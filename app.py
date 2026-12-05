@@ -1,20 +1,41 @@
-"""2X Option Ranker - Streamlit + yfinance."""
+"""2X Option Ranker - Streamlit + yfinance.
+
+Data is fetched only when you tap Fetch. Yahoo calls are cached and rate-limited
+app-wide. Saved contracts persist in the browser's localStorage.
+"""
+import json
 import math
-from datetime import date
+import re
+import threading
+import time
+from collections import deque
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+from scipy.stats import norm
+from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
-RATE = 0.04  # risk-free rate for Black-Scholes delta
+NY = ZoneInfo("America/New_York")
+TTL_OPEN, TTL_CLOSED = 120, 1800      # reuse Yahoo data this long (s): market open / closed
+TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
+MAX_PER_MIN, MAX_PER_HOUR = 20, 300   # app-wide Yahoo request caps
+BACKOFF = 180                         # pause (s) after Yahoo rate-limits the app
+RATE_FALLBACK = 0.04
 INDEX = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XEO", "XND", "MRUT"}
+SYM_RE = re.compile(r"^[A-Z0-9.\-^]{1,12}$")
+LS_KEY = "oxr_saved"
 # label -> (column, ascending by default)
 RANK = {
     "% to Double (Expiry)": ("need2", True),
     "% to Breakeven (Expiry)": ("needbe", True),
+    "Prob. of Doubling (Expiry)": ("pr2", False),
+    "Prob. of Breakeven (Expiry)": ("prbe", False),
     "IV / HV Ratio": ("ivhv", True),
     "Implied Volatility": ("iv", True),
     "Delta |Δ|": ("absdelta", False),
@@ -24,22 +45,27 @@ RANK = {
     "Volume": ("volume", False),
     "Bid-Ask Spread %": ("spread", True),
 }
+TILE_OF = {"need2": 0, "needbe": 1, "pr2": 2, "prbe": 2, "ivhv": 3, "iv": 3}
 
 CSS = """<style>
-.oc{border:1px solid rgba(128,128,128,.3);border-radius:14px;padding:10px 12px;margin-bottom:10px}
+.st-key-ls{position:absolute!important;width:0;height:0;overflow:hidden}
 .oh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-weight:700}
 .rk{font-family:monospace;font-size:.8em;padding:1px 6px;border-radius:7px;background:rgba(20,195,142,.15);color:#14c38e}
+.tk{font-family:monospace;font-size:.85em;padding:1px 6px;border-radius:7px;border:1px solid rgba(128,128,128,.4)}
 .c{color:#14c38e}.p{color:#f26b7f}.cy{color:#22b8d4}
 .mn{font-size:.7em;padding:1px 5px;border-radius:6px;border:1px solid rgba(128,128,128,.4);opacity:.8}
-.tg{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0 6px}
+.ct{font-size:.72em;opacity:.6;font-family:monospace;text-align:right}
+.tg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:8px 0 6px}
+@media (max-width:560px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:5px 7px;font-family:monospace;min-width:0}
 .tl.hl{border-color:#14c38e;background:rgba(20,195,142,.08)}
-.tl small{display:block;opacity:.65;font-size:.72em;white-space:nowrap;overflow:hidden}
+.tl small{display:block;opacity:.65;font-size:.72em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tl b{font-size:.95em}
 .inf{font-family:monospace;font-size:.75em;opacity:.75}
 </style>"""
 
 
+# ---------- helpers ----------
 def ysym(s):
     """App ticker -> Yahoo ticker (SPX -> ^SPX, BRK.B -> BRK-B)."""
     return s if s.startswith("^") else ("^" + s if s in INDEX else s.replace(".", "-"))
@@ -52,149 +78,416 @@ def safe(fn, default=None):
         return default
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def load_quote(sym):
+def num(x):
+    try:
+        x = float(x)
+        return x if math.isfinite(x) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def market_open():
+    n = datetime.now(NY)
+    return n.weekday() < 5 and (9, 30) <= (n.hour, n.minute) < (16, 15)
+
+
+def years_to(exp):
+    """Time to expiry (years), counting to 4pm ET on expiry day."""
+    end = datetime.fromisoformat(exp).replace(hour=16, tzinfo=NY)
+    return max((end - datetime.now(NY)).total_seconds(), 3600) / (365 * 86400)
+
+
+def dte(exp):
+    return (date.fromisoformat(exp) - date.today()).days
+
+
+def default_exp(exps, min_dte):
+    ok = [e for e in exps if dte(e) >= min_dte]
+    return ok[0] if ok else exps[-1]
+
+
+def fmt_mkt_time(ts):
+    try:
+        t = pd.Timestamp(ts, unit="s", tz="UTC") if isinstance(ts, (int, float)) else pd.Timestamp(ts)
+        t = t.tz_localize("UTC") if t.tzinfo is None else t
+        return t.tz_convert(NY).strftime("%b %d %H:%M ET")
+    except Exception:
+        return None
+
+
+def local_time(ts):
+    tz = safe(lambda: ZoneInfo(st.context.timezone)) or ZoneInfo("UTC")
+    return datetime.fromtimestamp(ts, tz).strftime("%H:%M:%S")
+
+
+# ---------- Yahoo gateway: shared cache + app-wide rate limit ----------
+class Busy(Exception):
+    pass
+
+
+@st.cache_resource
+def _yahoo_state():
+    """One per server process, shared by all sessions."""
+    return {"lock": threading.Lock(), "cache": {}, "log": deque(), "block": 0.0}
+
+
+def yahoo(key, fn, ttl, cost=1):
+    """Return (value, fetched_at, note). Serves fresh cache; else calls Yahoo within limits.
+    When limited, falls back to stale cache if any."""
+    s, now = _yahoo_state(), time.time()
+    with s["lock"]:
+        hit = s["cache"].get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1], hit[0], None
+        log = s["log"]
+        while log and now - log[0] > 3600:
+            log.popleft()
+        per_min = sum(1 for t in log if now - t < 60)
+        if now < s["block"]:
+            why = f"Yahoo asked the app to slow down; retry in {s['block'] - now:.0f}s."
+        elif per_min + cost > MAX_PER_MIN or len(log) + cost > MAX_PER_HOUR:
+            why = "Request limit reached; wait a minute and tap Fetch again."
+        else:
+            why = None
+            log.extend([now] * cost)
+        if why:
+            if hit:
+                return hit[1], hit[0], "Showing cached data. " + why
+            raise Busy(why)
+    try:
+        val = fn()
+    except Exception as e:
+        if "RateLimit" in type(e).__name__ or "Too Many" in str(e):
+            with s["lock"]:
+                s["block"] = time.time() + BACKOFF
+            raise Busy(f"Yahoo rate-limited the app; paused for {BACKOFF // 60} min.") from e
+        raise
+    with s["lock"]:
+        s["cache"] = {k: v for k, v in s["cache"].items() if now - v[0] < 3 * 3600}  # prune
+        s["cache"][key] = (now, val)
+    return val, now, None
+
+
+def _quote(sym):
+    """Expirations + 1y daily history (price, 1y HV, TTM dividends): 2 Yahoo requests."""
     t = yf.Ticker(ysym(sym))
-    exps = list(t.options)
-    closes = safe(lambda: t.history(period="3mo")["Close"].dropna(), pd.Series(dtype=float))
-    price = safe(lambda: float(t.fast_info.last_price)) or (float(closes.iloc[-1]) if len(closes) else None)
-    prev = safe(lambda: float(t.fast_info.previous_close))
-    r = np.log(closes / closes.shift()).dropna().tail(30)
+    exps = [e for e in t.options if e >= date.today().isoformat()]
+    h = t.history(period="1y", interval="1d", auto_adjust=True)
+    md = safe(lambda: t.history_metadata) or {}
+    close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
+    price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
+    ret = np.log(close / close.shift()).dropna()
+    div = h["Dividends"] if "Dividends" in h else pd.Series(dtype=float)
+    ttm = float(div[div.index > h.index[-1] - pd.Timedelta(days=365)].sum()) if len(div) else 0.0
     return {
-        "name": safe(lambda: t.info.get("shortName")),
+        "name": safe(lambda: md.get("shortName") or md.get("longName")),
         "price": price,
-        "chg": (price / prev - 1) * 100 if price and prev else None,
-        "hv": float(r.std() * math.sqrt(252)) if len(r) >= 5 else None,
-        "asof": closes.index[-1].strftime("%b %d, %Y") if len(closes) else "",
-        "exps": [e for e in exps if (date.fromisoformat(e) - date.today()).days >= 0],
+        "chg": (price / close.iloc[-2] - 1) * 100 if price and len(close) > 1 else None,
+        "hv": float(ret.std() * math.sqrt(252)) if len(ret) >= 20 else None,  # 1y lookback
+        "div_ttm": ttm,
+        "q": math.log1p(ttm / price) if price else 0.0,  # continuous dividend yield
+        "asof": fmt_mkt_time(safe(lambda: md["regularMarketTime"])),
+        "exps": exps,
     }
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def load_chain(sym, exp):
+def _chain(sym, exp):
     oc = yf.Ticker(ysym(sym)).option_chain(exp)
-    return oc.calls, oc.puts
+    u = oc.underlying or {}
+    return oc.calls, oc.puts, num(u.get("regularMarketPrice"))  # spot at chain time
 
 
-def bs_delta(S, K, T, iv, call):
-    if not (S and K and T > 0 and iv and iv > 0.005) or math.isnan(iv):
-        return np.nan
-    d1 = (math.log(S / K) + (RATE + iv * iv / 2) * T) / (iv * math.sqrt(T))
-    n = 0.5 * (1 + math.erf(d1 / math.sqrt(2)))
-    return n if call else n - 1
+def _rate():
+    """13-week T-bill yield (^IRX) as continuous rate."""
+    c = yf.Ticker("^IRX").history(period="5d")["Close"].dropna()
+    return math.log1p(float(c.iloc[-1]) / 100)
 
 
-def rank_rows(df, S0, hv, call, basis, mny, hide_nq, T):
+def fetch(sym, exp=None, keep_exp=False):
+    """User-triggered fetch (button callbacks only). keep_exp: use exp even for a new ticker."""
+    ss = st.session_state
+    sym = str(sym or "").upper().strip().lstrip("$")
+    if not SYM_RE.match(sym):
+        ss.err = "Enter a valid ticker."
+        return
+    ttl = TTL_OPEN if market_open() else TTL_CLOSED
+    try:
+        q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2)
+        if not q["exps"] or not q["price"]:
+            raise LookupError(f"{sym}: no listed options or no price on Yahoo.")
+        D = ss.get("data")
+        same = D is not None and D["sym"] == sym
+        if not ((same or keep_exp) and exp in q["exps"]):
+            exp = default_exp(q["exps"], ss.f_mindte)
+        (calls, puts, uspot), tc, n2 = yahoo(("c", sym, exp), lambda: _chain(sym, exp), ttl, cost=1)
+        try:
+            rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
+        except Exception:
+            rate = RATE_FALLBACK
+        ss.data = dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"],
+                       rate=rate, fetched=min(tq, tc), note=n1 or n2)
+        ss.err, ss.f_sym, ss.f_exp = None, sym, exp
+        if not same:
+            ss.focus = None
+        st.query_params["t"] = sym
+    except Busy as e:
+        ss.err = str(e)
+    except Exception as e:
+        ss.err = f"Couldn't load {sym}: {e}"
+
+
+# ---------- pricing (Black-Scholes-Merton with dividend yield q) ----------
+def bs_price(S, K, T, r, q, sig, call):
+    sq = sig * np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + sig ** 2 / 2) * T) / sq
+    d2 = d1 - sq
+    if call:
+        return S * np.exp(-q * T) * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
+    return K * np.exp(-r * T) * norm.cdf(-d2) - S * np.exp(-q * T) * norm.cdf(-d1)
+
+
+def implied_vol(price, S, K, T, r, q, call):
+    """Vectorized bisection; NaN where price is outside model bounds."""
+    lo, hi = np.full(K.shape, 1e-3), np.full(K.shape, 5.0)
+    with np.errstate(all="ignore"):
+        ok = (price > bs_price(S, K, T, r, q, lo, call)) & (price < bs_price(S, K, T, r, q, hi, call))
+        for _ in range(50):
+            mid = (lo + hi) / 2
+            up = bs_price(S, K, T, r, q, mid, call) < price
+            lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+    return np.where(ok, (lo + hi) / 2, np.nan)
+
+
+def enrich(df, S0, hv, call, basis, T, r, q):
     df = df.copy()
     bid, ask = df["bid"].where(df["bid"] > 0), df["ask"].where(df["ask"] > 0)
-    df["p"] = {"Ask": ask, "Bid": bid, "Mid": (bid + ask) / 2,
-               "Last": df["lastPrice"].where(df["lastPrice"] > 0)}[basis]
-    if hide_nq:
-        df = df[df["p"].notna()]
-    K, p, sg = df["strike"], df["p"], 1 if call else -1
-    df["be"], df["t2"] = K + sg * p, K + sg * 2 * p        # breakeven & 2x price at expiry
-    df.loc[df["t2"] <= 0, "t2"] = np.nan
-    df["tobe"], df["to2"] = df["be"] / S0 - 1, df["t2"] / S0 - 1
+    last, mid = df["lastPrice"].where(df["lastPrice"] > 0), (bid + ask) / 2
+    df["p"] = {"Ask": ask, "Bid": bid, "Mid": mid, "Last": last}[basis]
+    K, p, sg = df["strike"].to_numpy(float), df["p"].to_numpy(float), 1 if call else -1
+    be, t2 = K + sg * p, K + 2 * sg * p                    # breakeven & 2x price at expiry
+    t2 = np.where(t2 > 0, t2, np.nan)
+    df["be"], df["t2"] = be, t2
+    df["tobe"], df["to2"] = be / S0 - 1, t2 / S0 - 1
     df["needbe"], df["need2"] = sg * df["tobe"], sg * df["to2"]  # move needed in favorable direction
     df["itm"] = K < S0 if call else K > S0
-    df["atm"] = (K / S0 - 1).abs() <= 0.01
-    if mny != "All":
-        df = df[df["itm"] == (mny == "ITM")]
-    df["iv"] = df["impliedVolatility"].where(df["impliedVolatility"] > 0.005)  # Yahoo sends ~0 off-hours
-    df["ivhv"] = df["iv"] / hv if hv else np.nan
-    df["delta"] = [bs_delta(S0, k, T, v, call) for k, v in zip(df["strike"], df["iv"])]
+    df["atm"] = np.abs(K / S0 - 1) <= 0.01
+    # own IV from mid (else last) incl. rates & dividends; fallback to Yahoo IV
+    iv = implied_vol(mid.fillna(last).to_numpy(float), S0, K, T, r, q, call)
+    yiv = df["impliedVolatility"].where(df["impliedVolatility"] > 0.005)
+    df["iv"] = pd.Series(iv, index=df.index).fillna(yiv)
+    sig = df["iv"].to_numpy(float)
+    with np.errstate(all="ignore"):
+        sq = sig * np.sqrt(T)
+        d1 = (np.log(S0 / K) + (r - q + sig ** 2 / 2) * T) / sq
+        df["delta"] = np.exp(-q * T) * (norm.cdf(d1) - (0 if call else 1))
+        F = S0 * np.exp((r - q) * T)                       # dividend-adjusted forward
+        above = lambda X: norm.cdf((np.log(F / X) - sig ** 2 * T / 2) / sq)  # P(S_T > X)
+        if call:
+            df["pr2"], df["prbe"] = above(t2), above(be)
+        else:
+            df["pr2"] = np.where(np.isnan(t2) & ~np.isnan(p * sig), 0.0, 1 - above(t2))
+            df["prbe"] = np.where(be > 0, 1 - above(be), 0.0)
+        df.loc[df["p"].isna() | df["iv"].isna(), ["pr2", "prbe"]] = np.nan
     df["absdelta"] = df["delta"].abs()
-    df["spread"] = (ask - bid) / ((ask + bid) / 2)
+    df["ivhv"] = df["iv"] / hv if hv else np.nan
+    df["spread"] = (ask - bid) / mid
+    df["key"] = [f"{k:g}" for k in K]
     return df
 
 
-def fp(x):
-    return "—" if pd.isna(x) else f"{x * 100:+.1f}%"
+# ---------- formatting ----------
+def fp(x, signed=True):
+    return "—" if x is None or pd.isna(x) else (f"{x * 100:+.1f}%" if signed else f"{x * 100:.0f}%")
 
 
 def fm(x):
-    return "—" if pd.isna(x) else f"${x:,.2f}"
+    return "—" if x is None or pd.isna(x) else f"${x:,.2f}"
 
 
 def fn(x):
-    if pd.isna(x):
+    if x is None or pd.isna(x):
         return "—"
     return f"{x / 1e3:.1f}k" if x >= 1e3 else f"{x:.0f}"
 
 
-def card(i, r, call, basis, hl):
-    mn = "ATM" if r.atm else "ITM" if r.itm else "OTM"
-    tile = lambda key, lbl, v, s: f'<div class="tl{" hl" if hl == key else ""}"><small>{lbl}</small><b>{v}</b><small>{s}</small></div>'
-    info = " · ".join(x for x in [
-        f"Δ {r.delta:.2f}" if pd.notna(r.delta) else "",
-        f"OI {fn(r.openInterest)}", f"Vol {fn(r.volume)}",
-        f"B/A {fm(r.bid)}/{fm(r.ask)}",
-        f"Sprd {r.spread * 100:.1f}%" if pd.notna(r.spread) else ""] if x)
-    return f"""<div class="oc"><div class="oh"><span><span class="rk">#{i}</span> ${r.strike:,.2f}
-<span class="{'c' if call else 'p'}">{'CALL' if call else 'PUT'}</span> <span class="mn">{mn}</span></span>
-<span class="cy">{fm(r.p)} <small style="opacity:.6">{basis.lower()}</small></span></div>
-<div class="tg">{tile('need2', '% TO 2X', fp(r.to2), '@ ' + fm(r.t2))}{tile('needbe', '% TO B/E', fp(r.tobe), '@ ' + fm(r.be))}
-{tile('ivhv', 'IV / HV', f'{r.ivhv:.2f}x' if pd.notna(r.ivhv) else '—', f'IV {r.iv * 100:.1f}%' if pd.notna(r.iv) else 'IV —')}</div>
-<div class="inf">{info}</div></div>"""
+def nn(x, nd=4):
+    """JSON-safe rounded float."""
+    return None if x is None or pd.isna(x) else round(float(x), nd)
+
+
+def tiles(d, hl):
+    t = lambda i, lbl, v, s: f'<div class="tl{" hl" if hl == i else ""}"><small>{lbl}</small><b>{v}</b><small>{s}</small></div>'
+    ivhv = "—" if d.get("ivhv") is None or pd.isna(d["ivhv"]) else f"{d['ivhv']:.2f}x"
+    ivs = f"IV {d['iv'] * 100:.1f}%" if d.get("iv") is not None and not pd.isna(d["iv"]) else "IV —"
+    return (f'<div class="tg">{t(0, "% TO 2X", fp(d["to2"]), "@ " + fm(d["t2"]))}'
+            f'{t(1, "% TO B/E", fp(d["tobe"]), "@ " + fm(d["be"]))}'
+            f'{t(2, "PROB 2X", fp(d["pr2"], False), "B/E " + fp(d["prbe"], False))}'
+            f'{t(3, "IV / HV", ivhv, ivs)}</div>')
+
+
+def html(s):
+    st.markdown(s.replace("$", "&#36;"), unsafe_allow_html=True)  # $ escaped so it's not LaTeX
+
+
+# ---------- saved contracts (localStorage) ----------
+def storage_sync():
+    """Load saved list from localStorage once; afterwards mirror every change back."""
+    ss = st.session_state
+    with st.container(key="ls"):
+        if not ss.get("saved_loaded"):
+            raw = streamlit_js_eval(js_expressions=f"localStorage.getItem('{LS_KEY}') || '[]'", key="ls_get")
+            if raw is not None:
+                ss.saved = safe(lambda: json.loads(raw), []) or []
+                ss.saved_loaded = True
+        if ss.get("saved_loaded"):
+            js = json.dumps(ss.saved, separators=(",", ":"))
+            streamlit_js_eval(js_expressions=f"localStorage.setItem('{LS_KEY}', {json.dumps(js)})",
+                              want_output=False, key="ls_set")
+
+
+def toggle_save(item):
+    ss = st.session_state
+    if not ss.get("saved_loaded"):
+        st.toast("Saved list still loading, try again")
+        return
+    i = next((j for j, x in enumerate(ss.saved) if x["k"] == item["k"]), None)
+    if i is None:
+        ss.saved.append(item)
+        st.toast("Saved")
+    else:
+        ss.saved.pop(i)
+        st.toast("Removed")
+
+
+def open_saved(s):
+    ss = st.session_state
+    ss.w_type, ss.w_basis, ss.w_mny = ("Calls" if s["type"] == "C" else "Puts"), s["basis"], "All"
+    D = ss.get("data")
+    if not (D and D["sym"] == s["sym"] and D["exp"] == s["exp"]):
+        fetch(s["sym"], s["exp"], keep_exp=True)
+    ss.focus = s["k"]
+    st.toast("Loaded in Screener tab")
 
 
 # ---------- UI ----------
-st.markdown(CSS, unsafe_allow_html=True)
+ss = st.session_state
+ss.setdefault("f_sym", st.query_params.get("t", "NVDA"))
+ss.setdefault("f_mindte", 180)
+ss.setdefault("saved", [])
+html(CSS)
+storage_sync()
 st.markdown("### 📈 2X Option Ranker")
-sym = st.text_input("Ticker", st.query_params.get("t", "NVDA")).upper().strip().lstrip("$")
-st.query_params["t"] = sym  # bookmarkable
+tab_scr, tab_sav = st.tabs(["Screener", "Saved"])
 
-with st.expander("Settings"):
-    min_dte = st.number_input("Default min days to expiry", 0, 2000, 180)
-    hide_nq = st.checkbox("Hide contracts with no quote", True)
+with tab_scr:
+    D = ss.get("data")
+    with st.form("fetch_form", border=False):
+        st.text_input("Ticker", key="f_sym")
+        if D:
+            st.selectbox("Expiration", D["q"]["exps"], key="f_exp",
+                         format_func=lambda e: f"{date.fromisoformat(e):%b %d, %Y} · {dte(e)} DTE")
+        with st.expander("Settings"):
+            st.number_input("Default min days to expiry", 0, 2000, key="f_mindte")
+        st.form_submit_button("Fetch", type="primary", width="stretch",
+                              on_click=lambda: fetch(ss.f_sym, ss.get("f_exp")))
+    if ss.get("err"):
+        st.error(ss.err)
+    if not D:
+        st.info("Enter a ticker and tap **Fetch**. Nothing is downloaded until you do.")
+    else:
+        q, S0, r = D["q"], D["spot"], D["rate"]
+        T = years_to(D["exp"])
+        F = S0 * math.exp((r - q["q"]) * T)
+        st.metric(q["name"] or D["sym"], fm(S0), None if q["chg"] is None else f"{q['chg']:+.2f}%")
+        st.caption(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'} · Div yield {q['q'] * 100:.2f}% "
+                   f"(TTM {fm(q['div_ttm'])}) · Rate {r * 100:.2f}% · Fwd at expiry {fm(F)}")
+        age = time.time() - D["fetched"]
+        st.caption(f"{D['sym']} {D['exp']} ({dte(D['exp'])} DTE) · quote {q['asof'] or '—'} · "
+                   f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options ~15 min delayed")
+        if D.get("note"):
+            st.warning(D["note"])
 
-try:
-    with st.spinner(f"Loading {sym}…"):
-        q = load_quote(sym)
-except Exception as e:
-    st.error(f"Couldn't load {sym}: {e}")
-    st.stop()
-if not q["exps"] or not q["price"]:
-    st.error(f"{sym}: no listed options or no price on Yahoo.")
-    st.stop()
+        typ = st.radio("Option type", ["Calls", "Puts"], horizontal=True, key="w_type")
+        basis = st.radio("Price basis", ["Ask", "Mid", "Bid", "Last"], horizontal=True, key="w_basis")
+        rank = st.selectbox("Rank by", list(RANK), key="w_rank")
+        col, asc_default = RANK[rank]
+        order = st.radio("Order", ["Asc", "Desc"], index=0 if asc_default else 1, horizontal=True, key=f"w_ord_{rank}")
+        mny = st.radio("Moneyness", ["All", "OTM", "ITM"], horizontal=True, key="w_mny")
+        hide_nq = st.checkbox("Hide contracts with no quote", True, key="w_hide")
 
-c1, c2 = st.columns([3, 1])
-c1.metric(q["name"] or sym, fm(q["price"]), None if q["chg"] is None else f"{q['chg']:+.2f}%")
-if c2.button("↻ Refresh"):
-    st.cache_data.clear()
-    st.rerun()
-st.caption(f"30d HV: {q['hv'] * 100:.1f}% · last bar {q['asof']} · Yahoo (options ~15 min delayed)"
-           if q["hv"] else f"Yahoo · last bar {q['asof']}")
+        call = typ == "Calls"
+        rows = enrich(D["calls"] if call else D["puts"], S0, q["hv"], call, basis, T, r, q["q"])
+        rows["key"] = [f"{D['sym']}|{D['exp']}|{'C' if call else 'P'}|{k}" for k in rows["key"]]
+        focus = rows[rows["key"] == ss.get("focus")]
+        if hide_nq:
+            rows = rows[rows["p"].notna()]
+        if mny != "All":
+            rows = rows[rows["itm"] == (mny == "ITM")]
+        rows = rows.sort_values([col, "strike"], ascending=[order == "Asc", True], na_position="last")
+        n = st.select_slider("Show", [20, 50, 100, "All"], value=20, key="w_n")
+        st.caption(f"{len(rows)} contracts · {basis} price")
+        if rows.empty:
+            st.info("No contracts. Try another expiry, the Last price basis (Yahoo often shows 0 bid/ask when closed), or All.")
+        saved_keys = {x["k"] for x in ss.saved}
+        hl = TILE_OF.get(col)
 
-typ = st.radio("Option type", ["Calls", "Puts"], horizontal=True)
-basis = st.radio("Price basis", ["Ask", "Mid", "Bid", "Last"], horizontal=True)
-dte = {e: (date.fromisoformat(e) - date.today()).days for e in q["exps"]}
-ok = [e for e in q["exps"] if dte[e] >= min_dte]
-default = ok[0] if ok else q["exps"][-1]
-exp = st.selectbox("Expiration", q["exps"], index=q["exps"].index(default),
-                   format_func=lambda e: f"{date.fromisoformat(e):%b %d, %Y} · {dte[e]} DTE" + (" (default)" if e == default else ""))
-rank = st.selectbox("Rank by", list(RANK))
-col, asc_default = RANK[rank]
-order = st.radio("Order", ["Asc", "Desc"], index=0 if asc_default else 1, horizontal=True, key=f"ord_{rank}")
-mny = st.radio("Moneyness", ["All", "OTM", "ITM"], horizontal=True)
+        def show(label, r_, uid):
+            d = r_._asdict()
+            with st.container(border=True):
+                mn = "ATM" if r_.atm else "ITM" if r_.itm else "OTM"
+                cost = f"${r_.p * 100:,.0f}/ct" if not pd.isna(r_.p) else "no quote"
+                info = " · ".join(x for x in [
+                    f"Δ {r_.delta:.2f}" if not pd.isna(r_.delta) else "",
+                    f"OI {fn(r_.openInterest)}", f"Vol {fn(r_.volume)}", f"B/A {fm(r_.bid)}/{fm(r_.ask)}",
+                    f"Sprd {r_.spread * 100:.1f}%" if not pd.isna(r_.spread) else ""] if x)
+                html(f'<div class="oh"><span><span class="rk">{label}</span> {fm(r_.strike)} '
+                     f'<span class="{"c" if call else "p"}">{"CALL" if call else "PUT"}</span> <span class="mn">{mn}</span></span>'
+                     f'<span class="cy">{fm(r_.p)} <small style="opacity:.6">{basis.lower()}</small></span></div>'
+                     f'<div class="ct">{cost}</div>{tiles(d, hl)}<div class="inf">{info}</div>')
+                item = {"k": r_.key, "sym": D["sym"], "exp": D["exp"], "type": "C" if call else "P",
+                        "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
+                        "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "pr2": nn(r_.pr2),
+                        "prbe": nn(r_.prbe), "iv": nn(r_.iv), "ivhv": nn(r_.ivhv), "delta": nn(r_.delta),
+                        "at": int(time.time())}
+                on = r_.key in saved_keys
+                st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", on_click=toggle_save, args=(item,))
 
-try:
-    with st.spinner("Loading chain…"):
-        calls, puts = load_chain(sym, exp)
-except Exception as e:
-    st.error(f"Couldn't load chain: {e}")
-    st.stop()
+        for r_ in focus.itertuples():
+            st.caption("From Saved:")
+            show("★", r_, "f")
+        shown = rows if n == "All" else rows.head(n)
+        for i, r_ in enumerate(shown.itertuples()):
+            show(f"#{i + 1}", r_, "l")
+        st.caption("Calls: B/E = K + P, 2x = K + 2P. Puts: B/E = K − P, 2x = K − 2P (intrinsic at expiry). "
+                   "IV solved from mid with Black-Scholes-Merton using the T-bill rate and trailing dividend yield "
+                   "(European approx.). Prob = market-implied (risk-neutral) chance of finishing past the level "
+                   "at expiry. Not investment advice.")
 
-call = typ == "Calls"
-rows = rank_rows(calls if call else puts, q["price"], q["hv"], call, basis, mny, hide_nq, max(dte[exp], 0.5) / 365)
-rows = rows.sort_values([col, "strike"], ascending=[order == "Asc", True], na_position="last")
-
-n = st.select_slider("Show", [20, 50, 100, "All"], value=20)
-st.caption(f"{len(rows)} contracts · {basis} price")
-if rows.empty:
-    st.info("No contracts for this filter. Try another expiry, the Last price basis (Yahoo often shows 0 bid/ask when closed), or All.")
-shown = rows if n == "All" else rows.head(n)
-html = "".join(card(i + 1, r, call, basis, col) for i, r in enumerate(shown.itertuples()))
-st.markdown(html.replace("$", "&#36;"), unsafe_allow_html=True)  # escape $ so it isn't parsed as LaTeX
-st.caption("Calls: B/E = K + P, 2x = K + 2P. Puts: B/E = K − P, 2x = K − 2P. Intrinsic value at expiry. "
-           "Delta from Black-Scholes using Yahoo IV. Not investment advice.")
+with tab_sav:
+    sv = ss.saved
+    if not ss.get("saved_loaded"):
+        st.caption("Loading saved contracts…")
+    elif not sv:
+        st.info("Nothing saved yet. Tap ☆ Save on any contract.")
+    else:
+        sort = st.selectbox("Sort", ["Recently saved", "% to Double", "Prob. of Doubling", "Ticker"], key="w_svsort")
+        key = {"Recently saved": lambda x: -x["at"], "% to Double": lambda x: abs(x["to2"]) if x["to2"] is not None else 9,
+               "Prob. of Doubling": lambda x: -(x["pr2"] or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
+        st.caption(f"{len(sv)} saved · stored in this browser")
+        for s in sorted(sv, key=key):
+            with st.container(border=True):
+                C = s["type"] == "C"
+                d = dte(s["exp"])
+                html(f'<div class="oh"><span><span class="tk">{s["sym"]}</span> {fm(s["K"])} '
+                     f'<span class="{"c" if C else "p"}">{"CALL" if C else "PUT"}</span></span>'
+                     f'<span class="cy">{fm(s["p"])} <small style="opacity:.6">{s["basis"].lower()}</small></span></div>'
+                     f'<div class="inf">{date.fromisoformat(s["exp"]):%b %d, %Y} ({"expired" if d < 0 else f"{d}d"}) · '
+                     f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"]):%b %d}'
+                     f'{" · Δ " + format(s["delta"], ".2f") if s.get("delta") is not None else ""}</div>'
+                     f'{tiles(s, None)}')
+                c1, c2 = st.columns(2)
+                c1.button("Open in Screener", key=f"op_{s['k']}", on_click=open_saved, args=(s,), width="stretch")
+                c2.button("Remove", key=f"rm_{s['k']}", on_click=toggle_save, args=(s,), width="stretch")
+        if st.button("Clear all saved"):
+            ss.saved = []
+            st.rerun()

@@ -1,2 +1,4 @@
 streamlit
 yfinance
+scipy
+streamlit-js-eval
