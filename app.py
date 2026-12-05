@@ -32,6 +32,8 @@ SYM_RE = re.compile(r"^[A-Z0-9.\-^]{1,12}$")
 LS_KEY = "oxr_saved"
 # label -> (column, ascending by default)
 RANK = {
+    "2X Ann. (move to 2X ÷ √T)": ("ann2", True),
+    "2X / HV (σ needed)": ("z2", True),
     "% to Double (Expiry)": ("need2", True),
     "% to Breakeven (Expiry)": ("needbe", True),
     "Prob. of Doubling (Expiry)": ("pr2", False),
@@ -45,7 +47,7 @@ RANK = {
     "Volume": ("volume", False),
     "Bid-Ask Spread %": ("spread", True),
 }
-TILE_OF = {"need2": 0, "needbe": 1, "pr2": 2, "prbe": 2, "ivhv": 3, "iv": 3}
+TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "pr2": "pr", "prbe": "pr", "ivhv": "iv", "iv": "iv"}
 
 CSS = """<style>
 .st-key-ls{position:absolute!important;width:0;height:0;overflow:hidden}
@@ -55,12 +57,12 @@ CSS = """<style>
 .c{color:#14c38e}.p{color:#f26b7f}.cy{color:#22b8d4}
 .mn{font-size:.7em;padding:1px 5px;border-radius:6px;border:1px solid rgba(128,128,128,.4);opacity:.8}
 .ct{font-size:.72em;opacity:.6;font-family:monospace;text-align:right}
-.tg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:8px 0 6px}
-@media (max-width:560px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:5px 7px;font-family:monospace;min-width:0}
+.tg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:8px 0 6px}
+@media (max-width:330px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:4px 6px;font-family:monospace;min-width:0}
 .tl.hl{border-color:#14c38e;background:rgba(20,195,142,.08)}
 .tl small{display:block;opacity:.65;font-size:.72em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tl b{font-size:.95em}
+.tl b{display:block;font-size:.95em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .inf{font-family:monospace;font-size:.75em;opacity:.75}
 </style>"""
 
@@ -86,6 +88,15 @@ def num(x):
         return None
 
 
+def today():
+    """Market date (server clock is usually UTC, which rolls over at 7-8pm ET)."""
+    return datetime.now(NY).date()
+
+
+def user_tz():
+    return safe(lambda: ZoneInfo(st.context.timezone)) or ZoneInfo("UTC")
+
+
 def market_open():
     n = datetime.now(NY)
     return n.weekday() < 5 and (9, 30) <= (n.hour, n.minute) < (16, 15)
@@ -98,7 +109,7 @@ def years_to(exp):
 
 
 def dte(exp):
-    return (date.fromisoformat(exp) - date.today()).days
+    return (date.fromisoformat(exp) - today()).days
 
 
 def default_exp(exps, min_dte):
@@ -116,8 +127,7 @@ def fmt_mkt_time(ts):
 
 
 def local_time(ts):
-    tz = safe(lambda: ZoneInfo(st.context.timezone)) or ZoneInfo("UTC")
-    return datetime.fromtimestamp(ts, tz).strftime("%H:%M:%S")
+    return datetime.fromtimestamp(ts, user_tz()).strftime("%H:%M:%S")
 
 
 # ---------- Yahoo gateway: shared cache + app-wide rate limit ----------
@@ -171,7 +181,7 @@ def yahoo(key, fn, ttl, cost=1):
 def _quote(sym):
     """Expirations + 1y daily history (price, 1y HV, TTM dividends): 2 Yahoo requests."""
     t = yf.Ticker(ysym(sym))
-    exps = [e for e in t.options if e >= date.today().isoformat()]
+    exps = [e for e in t.options if e >= today().isoformat()]
     h = t.history(period="1y", interval="1d", auto_adjust=True)
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
@@ -258,10 +268,47 @@ def implied_vol(price, S, K, T, r, q, call):
     return np.where(ok, (lo + hi) / 2, np.nan)
 
 
-def enrich(df, S0, hv, call, basis, T, r, q):
-    df = df.copy()
+def quotes(df):
+    """bid, ask, last (NaN if <= 0), mid, and last-only-if-traded-in-the-chain's-latest-session."""
     bid, ask = df["bid"].where(df["bid"] > 0), df["ask"].where(df["ask"] > 0)
-    last, mid = df["lastPrice"].where(df["lastPrice"] > 0), (bid + ask) / 2
+    last = df["lastPrice"].where(df["lastPrice"] > 0)
+    ltd = safe(lambda: pd.to_datetime(df["lastTradeDate"], utc=True).dt.tz_convert(NY).dt.normalize())
+    fresh = last.where(ltd >= ltd.max()) if ltd is not None else last
+    return bid, ask, last, (bid + ask) / 2, fresh
+
+
+def own_iv(df, S0, T, r, q, call):
+    """IV from mid, else a fresh last trade (stale lasts vs. today's spot give bogus IVs)."""
+    _, _, _, mid, fresh = quotes(df)
+    iv = implied_vol(mid.fillna(fresh).to_numpy(float), S0, df["strike"].to_numpy(float), T, r, q, call)
+    return pd.Series(iv, index=df["strike"].to_numpy(float)).groupby(level=0).mean()
+
+
+def smile(calls, puts, S0, T, r, q):
+    """Strike -> IV taken from the OTM side (calls K >= F, puts K < F), else the other side.
+    ITM quotes are wide and carry early-exercise premium, which a European model reads as extra IV."""
+    ic, ip = own_iv(calls, S0, T, r, q, True), own_iv(puts, S0, T, r, q, False)
+    k = ic.index.union(ip.index)
+    ic, ip = ic.reindex(k), ip.reindex(k)
+    F = S0 * math.exp((r - q) * T)
+    return pd.Series(np.where(k >= F, ic.fillna(ip), ip.fillna(ic)), index=k)
+
+
+def parity_fwd(calls, puts, S0, T, r, n=6):
+    """Forward from put-call parity F = K + e^(rT)(C - P); median of the n two-sided strikes nearest spot.
+    Exact for European index options; for VIX it recovers the futures price the options settle against."""
+    mid = lambda d: quotes(d)[3].groupby(d["strike"]).mean()
+    x = (mid(calls) - mid(puts)).dropna()
+    if x.empty:
+        return None
+    x = x.iloc[np.argsort(np.abs(x.index.to_numpy(float) - S0))[:n]]
+    F = float(np.median(x.index.to_numpy(float) + math.exp(r * T) * x.to_numpy(float)))
+    return F if 0.5 < F / S0 < 2 else None
+
+
+def enrich(df, sm, S0, hv, call, basis, T, r, q):
+    df = df.copy()
+    bid, ask, last, mid, _ = quotes(df)
     df["p"] = {"Ask": ask, "Bid": bid, "Mid": mid, "Last": last}[basis]
     K, p, sg = df["strike"].to_numpy(float), df["p"].to_numpy(float), 1 if call else -1
     be, t2 = K + sg * p, K + 2 * sg * p                    # breakeven & 2x price at expiry
@@ -269,12 +316,15 @@ def enrich(df, S0, hv, call, basis, T, r, q):
     df["be"], df["t2"] = be, t2
     df["tobe"], df["to2"] = be / S0 - 1, t2 / S0 - 1
     df["needbe"], df["need2"] = sg * df["tobe"], sg * df["to2"]  # move needed in favorable direction
+    with np.errstate(all="ignore"):
+        df["ann2"] = sg * np.log(t2 / S0) / np.sqrt(T)     # log move to 2X, annualized like vol (÷√T)
+    df["hv"] = hv
+    df["z2"] = df["ann2"] / hv if hv else np.nan           # 2X move in 1y-HV sigmas
     df["itm"] = K < S0 if call else K > S0
     df["atm"] = np.abs(K / S0 - 1) <= 0.01
-    # own IV from mid (else last) incl. rates & dividends; fallback to Yahoo IV
-    iv = implied_vol(mid.fillna(last).to_numpy(float), S0, K, T, r, q, call)
-    yiv = df["impliedVolatility"].where(df["impliedVolatility"] > 0.005)
-    df["iv"] = pd.Series(iv, index=df.index).fillna(yiv)
+    # IV from the OTM side of the smile (BSM w/ rate & q); fallback to Yahoo IV
+    yiv = df["impliedVolatility"].where(df["impliedVolatility"].between(0.005, 5))
+    df["iv"] = df["strike"].astype(float).map(sm).fillna(yiv)
     sig = df["iv"].to_numpy(float)
     with np.errstate(all="ignore"):
         sq = sig * np.sqrt(T)
@@ -291,8 +341,14 @@ def enrich(df, S0, hv, call, basis, T, r, q):
     df["absdelta"] = df["delta"].abs()
     df["ivhv"] = df["iv"] / hv if hv else np.nan
     df["spread"] = (ask - bid) / mid
-    df["key"] = [f"{k:g}" for k in K]
     return df
+
+
+def keys(rows, sym, exp, call):
+    """Stable contract key; :g rounded strikes >6 digits, and ^SPX can list SPX & SPXW at one strike."""
+    k = pd.Series([f"{sym}|{exp}|{'C' if call else 'P'}|{x:.10g}" for x in rows["strike"]], index=rows.index)
+    dup = k.duplicated(keep=False)
+    return k.where(~dup, k + "|" + rows["contractSymbol"].astype(str))
 
 
 # ---------- formatting ----------
@@ -316,13 +372,19 @@ def nn(x, nd=4):
 
 
 def tiles(d, hl):
+    """3x2 grid: row 1 = 2X metrics, row 2 = B/E, prob, IV/HV. Missing keys (old saves) show —."""
+    g = lambda k: d.get(k)
+    ok = lambda x: x is not None and not pd.isna(x)
     t = lambda i, lbl, v, s: f'<div class="tl{" hl" if hl == i else ""}"><small>{lbl}</small><b>{v}</b><small>{s}</small></div>'
-    ivhv = "—" if d.get("ivhv") is None or pd.isna(d["ivhv"]) else f"{d['ivhv']:.2f}x"
-    ivs = f"IV {d['iv'] * 100:.1f}%" if d.get("iv") is not None and not pd.isna(d["iv"]) else "IV —"
-    return (f'<div class="tg">{t(0, "% TO 2X", fp(d["to2"]), "@ " + fm(d["t2"]))}'
-            f'{t(1, "% TO B/E", fp(d["tobe"]), "@ " + fm(d["be"]))}'
-            f'{t(2, "PROB 2X", fp(d["pr2"], False), "B/E " + fp(d["prbe"], False))}'
-            f'{t(3, "IV / HV", ivhv, ivs)}</div>')
+    return ('<div class="tg">'
+            + t("2x", "% TO 2X", fp(g("to2")), "@ " + fm(g("t2")))
+            + t("ann", "2X ANN", fp(g("ann2")), "÷√T, log")
+            + t("z", "2X / HV", f"{g('z2'):.2f}σ" if ok(g("z2")) else "—", "HV " + fp(g("hv"), False))
+            + t("be", "% TO B/E", fp(g("tobe")), "@ " + fm(g("be")))
+            + t("pr", "PROB 2X", fp(g("pr2"), False), "B/E " + fp(g("prbe"), False))
+            + t("iv", "IV / HV", f"{g('ivhv'):.2f}x" if ok(g("ivhv")) else "—",
+                f"IV {g('iv') * 100:.1f}%" if ok(g("iv")) else "IV —")
+            + '</div>')
 
 
 def html(s):
@@ -397,10 +459,15 @@ with tab_scr:
     else:
         q, S0, r = D["q"], D["spot"], D["rate"]
         T = years_to(D["exp"])
-        F = S0 * math.exp((r - q["q"]) * T)
+        # European index options (and VIX, priced off futures): take the forward from put-call parity
+        Fp = parity_fwd(D["calls"], D["puts"], S0, T, r) if D["sym"].lstrip("^") in INDEX else None
+        qe = r - math.log(Fp / S0) / T if Fp else q["q"]
+        F = S0 * math.exp((r - qe) * T)
         st.metric(q["name"] or D["sym"], fm(S0), None if q["chg"] is None else f"{q['chg']:+.2f}%")
-        st.caption(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'} · Div yield {q['q'] * 100:.2f}% "
-                   f"(TTM {fm(q['div_ttm'])}) · Rate {r * 100:.2f}% · Fwd at expiry {fm(F)}")
+        qtxt = f"Carry q {qe * 100:.2f}% (put-call parity)" if Fp else \
+            f"Div yield {qe * 100:.2f}% (TTM {fm(q['div_ttm'])})"
+        st.caption(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'} · {qtxt} · Rate {r * 100:.2f}% · "
+                   f"Fwd at expiry {fm(F)}")
         age = time.time() - D["fetched"]
         st.caption(f"{D['sym']} {D['exp']} ({dte(D['exp'])} DTE) · quote {q['asof'] or '—'} · "
                    f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options ~15 min delayed")
@@ -416,8 +483,9 @@ with tab_scr:
         hide_nq = st.checkbox("Hide contracts with no quote", True, key="w_hide")
 
         call = typ == "Calls"
-        rows = enrich(D["calls"] if call else D["puts"], S0, q["hv"], call, basis, T, r, q["q"])
-        rows["key"] = [f"{D['sym']}|{D['exp']}|{'C' if call else 'P'}|{k}" for k in rows["key"]]
+        sm = smile(D["calls"], D["puts"], S0, T, r, qe)
+        rows = enrich(D["calls"] if call else D["puts"], sm, S0, q["hv"], call, basis, T, r, qe)
+        rows["key"] = keys(rows, D["sym"], D["exp"], call)
         focus = rows[rows["key"] == ss.get("focus")]
         if hide_nq:
             rows = rows[rows["p"].notna()]
@@ -448,7 +516,7 @@ with tab_scr:
                         "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
                         "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "pr2": nn(r_.pr2),
                         "prbe": nn(r_.prbe), "iv": nn(r_.iv), "ivhv": nn(r_.ivhv), "delta": nn(r_.delta),
-                        "at": int(time.time())}
+                        "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "at": int(time.time())}
                 on = r_.key in saved_keys
                 st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", on_click=toggle_save, args=(item,))
 
@@ -459,9 +527,11 @@ with tab_scr:
         for i, r_ in enumerate(shown.itertuples()):
             show(f"#{i + 1}", r_, "l")
         st.caption("Calls: B/E = K + P, 2x = K + 2P. Puts: B/E = K − P, 2x = K − 2P (intrinsic at expiry). "
-                   "IV solved from mid with Black-Scholes-Merton using the T-bill rate and trailing dividend yield "
-                   "(European approx.). Prob = market-implied (risk-neutral) chance of finishing past the level "
-                   "at expiry. Not investment advice.")
+                   "2X Ann = ln(2x level / spot) ÷ √T (years), annualized like volatility so expiries compare; "
+                   "2X/HV = that ÷ 1y HV = σ-moves needed. "
+                   "IV solved from mid (OTM side per strike) with Black-Scholes-Merton using the T-bill rate and "
+                   "trailing dividend yield, or the parity forward for indices (European approx.). Prob = "
+                   "market-implied (risk-neutral) chance of finishing past the level at expiry. Not investment advice.")
 
 with tab_sav:
     sv = ss.saved
@@ -470,8 +540,12 @@ with tab_sav:
     elif not sv:
         st.info("Nothing saved yet. Tap ☆ Save on any contract.")
     else:
-        sort = st.selectbox("Sort", ["Recently saved", "% to Double", "Prob. of Doubling", "Ticker"], key="w_svsort")
-        key = {"Recently saved": lambda x: -x["at"], "% to Double": lambda x: abs(x["to2"]) if x["to2"] is not None else 9,
+        sort = st.selectbox("Sort", ["2X / HV", "2X Ann.", "Recently saved", "% to Double", "Prob. of Doubling",
+                                     "Ticker"], key="w_svsort")
+        nz = lambda v: 9e9 if v is None else v  # missing values last
+        key = {"2X / HV": lambda x: nz(x.get("z2")), "2X Ann.": lambda x: nz(x.get("ann2")),
+               "Recently saved": lambda x: -x["at"],
+               "% to Double": lambda x: nz(None if x["to2"] is None else (1 if x["type"] == "C" else -1) * x["to2"]),
                "Prob. of Doubling": lambda x: -(x["pr2"] or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
         st.caption(f"{len(sv)} saved · stored in this browser")
         for s in sorted(sv, key=key):
@@ -482,7 +556,7 @@ with tab_sav:
                      f'<span class="{"c" if C else "p"}">{"CALL" if C else "PUT"}</span></span>'
                      f'<span class="cy">{fm(s["p"])} <small style="opacity:.6">{s["basis"].lower()}</small></span></div>'
                      f'<div class="inf">{date.fromisoformat(s["exp"]):%b %d, %Y} ({"expired" if d < 0 else f"{d}d"}) · '
-                     f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"]):%b %d}'
+                     f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"], user_tz()):%b %d}'
                      f'{" · Δ " + format(s["delta"], ".2f") if s.get("delta") is not None else ""}</div>'
                      f'{tiles(s, None)}')
                 c1, c2 = st.columns(2)
