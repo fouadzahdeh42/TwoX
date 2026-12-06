@@ -310,7 +310,10 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q):
     df = df.copy()
     bid, ask, last, mid, _ = quotes(df)
     df["p"] = {"Ask": ask, "Bid": bid, "Mid": mid, "Last": last}[basis]
-    K, p, sg = df["strike"].to_numpy(float), df["p"].to_numpy(float), 1 if call else -1
+    K, sg = df["strike"].to_numpy(float), 1 if call else -1
+    intr = np.maximum(sg * (S0 - K), 0)
+    df.loc[df["p"] < 0.95 * intr, "p"] = np.nan          # below intrinsic = stale quote
+    p = df["p"].to_numpy(float)
     be, t2 = K + sg * p, K + 2 * sg * p                    # breakeven & 2x price at expiry
     t2 = np.where(t2 > 0, t2, np.nan)
     df["be"], df["t2"] = be, t2
@@ -531,7 +534,8 @@ with tab_scr:
                    "2X/HV = that ÷ 1y HV = σ-moves needed. "
                    "IV solved from mid (OTM side per strike) with Black-Scholes-Merton using the T-bill rate and "
                    "trailing dividend yield, or the parity forward for indices (European approx.). Prob = "
-                   "market-implied (risk-neutral) chance of finishing past the level at expiry. Not investment advice.")
+                   "market-implied (risk-neutral) chance of finishing past the level at expiry. "
+                   "Prices >5% below intrinsic are treated as stale (no quote). Not investment advice.")
 
 with tab_sav:
     sv = ss.saved
