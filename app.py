@@ -36,7 +36,7 @@ RANK = {
     "2X / HV (σ needed)": ("z2", True),
     "% to Double (Expiry)": ("need2", True),
     "% to Breakeven (Expiry)": ("needbe", True),
-    "Prob. of Doubling (Expiry)": ("pr2", False),
+    "Sell Ann. Return (Bid)": ("sell", False),
     "Prob. of Breakeven (Expiry)": ("prbe", False),
     "IV / HV Ratio": ("ivhv", True),
     "Implied Volatility": ("iv", True),
@@ -47,7 +47,7 @@ RANK = {
     "Volume": ("volume", False),
     "Bid-Ask Spread %": ("spread", True),
 }
-TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "pr2": "pr", "prbe": "pr", "ivhv": "iv", "iv": "iv"}
+TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell","ivhv": "iv", "iv": "iv"}
 
 CSS = """<style>
 .st-key-ls{position:absolute!important;width:0;height:0;overflow:hidden}
@@ -335,12 +335,13 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q):
         df["delta"] = np.exp(-q * T) * (norm.cdf(d1) - (0 if call else 1))
         F = S0 * np.exp((r - q) * T)                       # dividend-adjusted forward
         above = lambda X: norm.cdf((np.log(F / X) - sig ** 2 * T / 2) / sq)  # P(S_T > X)
-        if call:
-            df["pr2"], df["prbe"] = above(t2), above(be)
-        else:
-            df["pr2"] = np.where(np.isnan(t2) & ~np.isnan(p * sig), 0.0, 1 - above(t2))
-            df["prbe"] = np.where(be > 0, 1 - above(be), 0.0)
-        df.loc[df["p"].isna() | df["iv"].isna(), ["pr2", "prbe"]] = np.nan
+        df["prbe"] = above(be) if call else np.where(be > 0, 1 - above(be), 0.0)
+        df.loc[df["p"].isna() | df["iv"].isna(), "prbe"] = np.nan
+    # Sell yield at bid: covered call on spot / cash-secured put on strike, net of premium; simple annualized
+    b = bid.to_numpy(float)
+    cap = (S0 if call else K) - b
+    with np.errstate(all="ignore"):
+        df["sell"] = np.where(cap > 0, b / cap / T, np.nan)
     df["absdelta"] = df["delta"].abs()
     df["ivhv"] = df["iv"] / hv if hv else np.nan
     df["spread"] = (ask - bid) / mid
@@ -375,7 +376,7 @@ def nn(x, nd=4):
 
 
 def tiles(d, hl):
-    """3x2 grid: row 1 = 2X metrics, row 2 = B/E, prob, IV/HV. Missing keys (old saves) show —."""
+    """3x2 grid: row 1 = 2X metrics, row 2 = B/E, sell yield, IV/HV. Missing keys (old saves) show —."""
     g = lambda k: d.get(k)
     ok = lambda x: x is not None and not pd.isna(x)
     t = lambda i, lbl, v, s: f'<div class="tl{" hl" if hl == i else ""}"><small>{lbl}</small><b>{v}</b><small>{s}</small></div>'
@@ -384,7 +385,7 @@ def tiles(d, hl):
             + t("ann", "2X ANN", fp(g("ann2")), "÷√T, log")
             + t("z", "2X / HV", f"{g('z2'):.2f}σ" if ok(g("z2")) else "—", "HV " + fp(g("hv"), False))
             + t("be", "% TO B/E", fp(g("tobe")), "@ " + fm(g("be")))
-            + t("pr", "PROB 2X", fp(g("pr2"), False), "B/E " + fp(g("prbe"), False))
+            + t("sell", "SELL ANN", fp(g("sell"), False), "bid " + fm(g("bid")))
             + t("iv", "IV / HV", f"{g('ivhv'):.2f}x" if ok(g("ivhv")) else "—",
                 f"IV {g('iv') * 100:.1f}%" if ok(g("iv")) else "IV —")
             + '</div>')
@@ -509,6 +510,7 @@ with tab_scr:
                 cost = f"${r_.p * 100:,.0f}/ct" if not pd.isna(r_.p) else "no quote"
                 info = " · ".join(x for x in [
                     f"Δ {r_.delta:.2f}" if not pd.isna(r_.delta) else "",
+                    f"P(B/E) {fp(r_.prbe, False)}" if not pd.isna(r_.prbe) else "",
                     f"OI {fn(r_.openInterest)}", f"Vol {fn(r_.volume)}", f"B/A {fm(r_.bid)}/{fm(r_.ask)}",
                     f"Sprd {r_.spread * 100:.1f}%" if not pd.isna(r_.spread) else ""] if x)
                 html(f'<div class="oh"><span><span class="rk">{label}</span> {fm(r_.strike)} '
@@ -517,7 +519,7 @@ with tab_scr:
                      f'<div class="ct">{cost}</div>{tiles(d, hl)}<div class="inf">{info}</div>')
                 item = {"k": r_.key, "sym": D["sym"], "exp": D["exp"], "type": "C" if call else "P",
                         "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
-                        "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "pr2": nn(r_.pr2),
+                        "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "sell": nn(r_.sell), "bid": nn(r_.bid),
                         "prbe": nn(r_.prbe), "iv": nn(r_.iv), "ivhv": nn(r_.ivhv), "delta": nn(r_.delta),
                         "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "at": int(time.time())}
                 on = r_.key in saved_keys
@@ -533,8 +535,10 @@ with tab_scr:
                    "2X Ann = ln(2x level / spot) ÷ √T (years), annualized like volatility so expiries compare; "
                    "2X/HV = that ÷ 1y HV = σ-moves needed. "
                    "IV solved from mid (OTM side per strike) with Black-Scholes-Merton using the T-bill rate and "
-                   "trailing dividend yield, or the parity forward for indices (European approx.). Prob = "
-                   "market-implied (risk-neutral) chance of finishing past the level at expiry. "
+                   "trailing dividend yield, or the parity forward for indices (European approx.). "
+                   "Sell Ann = bid ÷ (spot − bid) for calls (covered) or bid ÷ (strike − bid) for puts "
+                   "(cash-secured), ÷ T years (simple, bid only, assumes expiry). P(B/E) = market-implied "
+                   "(risk-neutral) chance of finishing past breakeven at expiry. "
                    "Prices >5% below intrinsic are treated as stale (no quote). Not investment advice.")
 
 with tab_sav:
@@ -544,13 +548,13 @@ with tab_sav:
     elif not sv:
         st.info("Nothing saved yet. Tap ☆ Save on any contract.")
     else:
-        sort = st.selectbox("Sort", ["2X / HV", "2X Ann.", "Recently saved", "% to Double", "Prob. of Doubling",
+        sort = st.selectbox("Sort", ["2X / HV", "2X Ann.", "Recently saved", "% to Double", "Sell Ann.",
                                      "Ticker"], key="w_svsort")
         nz = lambda v: 9e9 if v is None else v  # missing values last
         key = {"2X / HV": lambda x: nz(x.get("z2")), "2X Ann.": lambda x: nz(x.get("ann2")),
                "Recently saved": lambda x: -x["at"],
                "% to Double": lambda x: nz(None if x["to2"] is None else (1 if x["type"] == "C" else -1) * x["to2"]),
-               "Prob. of Doubling": lambda x: -(x["pr2"] or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
+               "Sell Ann.": lambda x: -(x.get("sell") or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
         st.caption(f"{len(sv)} saved · stored in this browser")
         for s in sorted(sv, key=key):
             with st.container(border=True):
