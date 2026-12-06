@@ -306,15 +306,18 @@ def parity_fwd(calls, puts, S0, T, r, n=6):
     return F if 0.5 < F / S0 < 2 else None
 
 
-def enrich(df, sm, S0, hv, call, basis, T, r, q):
+def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0):
+    """fee: $ per contract, charged on open and on close."""
     df = df.copy()
+    f = fee / 100                                          # fee per share
     bid, ask, last, mid, _ = quotes(df)
     df["p"] = {"Ask": ask, "Bid": bid, "Mid": mid, "Last": last}[basis]
     K, sg = df["strike"].to_numpy(float), 1 if call else -1
     intr = np.maximum(sg * (S0 - K), 0)
     df.loc[df["p"] < 0.95 * intr, "p"] = np.nan          # below intrinsic = stale quote
     p = df["p"].to_numpy(float)
-    be, t2 = K + sg * p, K + 2 * sg * p                    # breakeven & 2x price at expiry
+    # breakeven & 2x level at expiry, net of open+close fees (2x: proceeds − f = 2(p + f))
+    be, t2 = K + sg * (p + 2 * f), K + sg * (2 * p + 3 * f)
     t2 = np.where(t2 > 0, t2, np.nan)
     df["be"], df["t2"] = be, t2
     df["tobe"], df["to2"] = be / S0 - 1, t2 / S0 - 1
@@ -337,8 +340,8 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q):
         above = lambda X: norm.cdf((np.log(F / X) - sig ** 2 * T / 2) / sq)  # P(S_T > X)
         df["prbe"] = above(be) if call else np.where(be > 0, 1 - above(be), 0.0)
         df.loc[df["p"].isna() | df["iv"].isna(), "prbe"] = np.nan
-    # Sell yield at bid: covered call on spot / cash-secured put on strike, net of premium; simple annualized
-    b = bid.to_numpy(float)
+    # Sell yield at bid less opening fee: covered call on spot / cash-secured put on strike; simple annualized
+    b = bid.to_numpy(float) - f
     cap = (S0 if call else K) - b
     with np.errstate(all="ignore"):
         df["sell"] = np.where(cap > 0, b / cap / T, np.nan)
@@ -485,10 +488,12 @@ with tab_scr:
         order = st.radio("Order", ["Asc", "Desc"], index=0 if asc_default else 1, horizontal=True, key=f"w_ord_{rank}")
         mny = st.radio("Moneyness", ["All", "OTM", "ITM"], horizontal=True, key="w_mny")
         hide_nq = st.checkbox("Hide contracts with no quote", True, key="w_hide")
+        ss.setdefault("w_fee", 2.0)
+        fee = st.number_input("Fee per contract ($, each side)", 0.0, 100.0, step=0.5, key="w_fee")
 
         call = typ == "Calls"
         sm = smile(D["calls"], D["puts"], S0, T, r, qe)
-        rows = enrich(D["calls"] if call else D["puts"], sm, S0, q["hv"], call, basis, T, r, qe)
+        rows = enrich(D["calls"] if call else D["puts"], sm, S0, q["hv"], call, basis, T, r, qe, fee)
         rows["key"] = keys(rows, D["sym"], D["exp"], call)
         focus = rows[rows["key"] == ss.get("focus")]
         if hide_nq:
@@ -507,7 +512,7 @@ with tab_scr:
             d = r_._asdict()
             with st.container(border=True):
                 mn = "ATM" if r_.atm else "ITM" if r_.itm else "OTM"
-                cost = f"${r_.p * 100:,.0f}/ct" if not pd.isna(r_.p) else "no quote"
+                cost = f"${r_.p * 100 + fee:,.0f}/ct incl. fee" if not pd.isna(r_.p) else "no quote"
                 info = " · ".join(x for x in [
                     f"Δ {r_.delta:.2f}" if not pd.isna(r_.delta) else "",
                     f"P(B/E) {fp(r_.prbe, False)}" if not pd.isna(r_.prbe) else "",
@@ -521,7 +526,7 @@ with tab_scr:
                         "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
                         "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "sell": nn(r_.sell), "bid": nn(r_.bid),
                         "prbe": nn(r_.prbe), "iv": nn(r_.iv), "ivhv": nn(r_.ivhv), "delta": nn(r_.delta),
-                        "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "at": int(time.time())}
+                        "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "fee": fee, "at": int(time.time())}
                 on = r_.key in saved_keys
                 st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", on_click=toggle_save, args=(item,))
 
@@ -531,13 +536,15 @@ with tab_scr:
         shown = rows if n == "All" else rows.head(n)
         for i, r_ in enumerate(shown.itertuples()):
             show(f"#{i + 1}", r_, "l")
-        st.caption("Calls: B/E = K + P, 2x = K + 2P. Puts: B/E = K − P, 2x = K − 2P (intrinsic at expiry). "
+        st.caption("With fee f per share (fee ÷ 100) paid on open and close: Calls B/E = K + P + 2f, "
+                   "2x = K + 2P + 3f (net proceeds double total cost). Puts: B/E = K − P − 2f, 2x = K − 2P − 3f "
+                   "(intrinsic at expiry). "
                    "2X Ann = ln(2x level / spot) ÷ √T (years), annualized like volatility so expiries compare; "
                    "2X/HV = that ÷ 1y HV = σ-moves needed. "
                    "IV solved from mid (OTM side per strike) with Black-Scholes-Merton using the T-bill rate and "
                    "trailing dividend yield, or the parity forward for indices (European approx.). "
-                   "Sell Ann = bid ÷ (spot − bid) for calls (covered) or bid ÷ (strike − bid) for puts "
-                   "(cash-secured), ÷ T years (simple, bid only, assumes expiry). P(B/E) = market-implied "
+                   "Sell Ann = net (bid − f) ÷ (spot − net) for calls (covered) or ÷ (strike − net) for puts "
+                   "(cash-secured), ÷ T years (simple, bid only, expires worthless, no closing fee). P(B/E) = market-implied "
                    "(risk-neutral) chance of finishing past breakeven at expiry. "
                    "Prices >5% below intrinsic are treated as stale (no quote). Not investment advice.")
 
