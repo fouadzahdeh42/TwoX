@@ -149,12 +149,14 @@ def _yahoo_state():
     return {"lock": threading.Lock(), "cache": {}, "log": deque(), "block": 0.0}
 
 
-def yahoo(key, fn, ttl, cost=1):
+def yahoo(key, fn, ttl, cost=1, ok=lambda v: True, what="no data"):
     """Return (value, fetched_at, note). Serves fresh cache; else calls Yahoo within limits.
-    When limited, falls back to stale cache if any."""
+    Results failing ok() are never cached (Yahoo sometimes returns empty data briefly).
+    When limited or the call fails, falls back to an older good cache entry if any."""
     s, now = _yahoo_state(), time.time()
     with s["lock"]:
         hit = s["cache"].get(key)
+        hit = hit if hit and safe(lambda: ok(hit[1])) else None  # ignore bad entries
         if hit and now - hit[0] < ttl:
             return hit[1], hit[0], None
         log = s["log"]
@@ -174,12 +176,16 @@ def yahoo(key, fn, ttl, cost=1):
             raise Busy(why)
     try:
         val = fn()
+        if not ok(val):
+            raise LookupError(f"Yahoo returned {what}. If it should have options, try Force fetch in a minute.")
     except Exception as e:
         if "RateLimit" in type(e).__name__ or "Too Many" in str(e):
             with s["lock"]:
                 s["block"] = time.time() + BACKOFF
-            raise Busy(f"Yahoo rate-limited the app; paused for {BACKOFF // 60} min.") from e
-        raise
+            e = Busy(f"Yahoo rate-limited the app; paused for {BACKOFF // 60} min.")
+        if hit:  # keep showing the last good data
+            return hit[1], hit[0], f"Refresh failed ({e}) Showing data from {local_time(hit[0])}."
+        raise e
     with s["lock"]:
         keep = max(TTL_FETCH, TTL_RATE)
         s["cache"] = {k: v for k, v in s["cache"].items() if now - v[0] < keep}  # prune
@@ -232,14 +238,14 @@ def fetch(sym, exp=None, keep_exp=False, force=False):
         return
     ttl, t0 = (0 if force else TTL_FETCH), time.time()
     try:
-        q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2)
-        if not q["exps"] or not q["price"]:
-            raise LookupError(f"{sym}: no listed options or no price on Yahoo.")
+        q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2,
+                          ok=lambda v: bool(v["exps"]) and bool(v["price"]), what="no options list or price")
         D = ss.get("data")
         same = D is not None and D["sym"] == sym
         if not ((same or keep_exp) and exp in q["exps"]):
             exp = default_exp(q["exps"], ss.f_mindte)
-        (calls, puts, uspot), tc, n2 = yahoo(("c", sym, exp), lambda: _chain(sym, exp), ttl, cost=1)
+        (calls, puts, uspot), tc, n2 = yahoo(("c", sym, exp), lambda: _chain(sym, exp), ttl, cost=1,
+                                             ok=lambda v: len(v[0]) + len(v[1]) > 0, what="an empty option chain")
         try:
             rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
         except Exception:
@@ -253,7 +259,7 @@ def fetch(sym, exp=None, keep_exp=False, force=False):
     except Busy as e:
         ss.err = str(e)
     except Exception as e:
-        ss.err = f"Couldn't load {sym}: {e}"
+        ss.err = f"Couldn't load {sym}. {e}"
     if ss.err and ss.get("data"):
         ss.f_exp = ss.data["exp"]  # failed load: expiry picker back to what's shown
 
