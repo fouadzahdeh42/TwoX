@@ -61,9 +61,15 @@ CSS = """<style>
 .c{color:#14c38e}.p{color:#f26b7f}.cy{color:#22b8d4}
 .mn{font-size:.7em;padding:1px 5px;border-radius:6px;border:1px solid rgba(128,128,128,.4);opacity:.8}
 .ct{font-size:.72em;opacity:.6;font-family:monospace;text-align:right}
-.tg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:8px 0 6px}
+.tg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin:4px 0 0}
 @media (max-width:330px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:4px 6px;font-family:monospace;min-width:0}
+.tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:2px 6px;font-family:monospace;min-width:0;line-height:1.3}
+/* compact contract card: tight padding, Save button overlaid on the cost row */
+[class*="st-key-cd_"]{padding:.5rem .6rem!important;gap:0!important;position:relative}
+[class*="st-key-cd_"] .oh{white-space:nowrap}
+[class*="st-key-cd_"] [data-testid="stMarkdownContainer"]{margin-bottom:0!important}
+[class*="st-key-sv_"]{position:absolute!important;left:.6rem;top:calc(.5rem + 1.6em - 5px);width:auto!important;z-index:1}
+[class*="st-key-sv_"] button{min-height:0!important;padding:0 .2rem!important;line-height:1.3}
 .tl.hl{border-color:#14c38e;background:rgba(20,195,142,.08)}
 .tl small{display:block;opacity:.65;font-size:.72em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tl b{display:block;font-size:.95em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -565,17 +571,13 @@ with tab_scr:
 
         def show(label, r_, uid):
             d = r_._asdict()
-            with st.container(border=True):
+            with st.container(border=True, key=f"cd_{uid}_{r_.key}"):
                 mn = "ATM" if r_.atm else "ITM" if r_.itm else "OTM"
                 cost = f"${r_.p * 100 + fee:,.0f}/ct incl. fee" if not pd.isna(r_.p) else "no quote"
-                info = " · ".join(x for x in [  # Δ, OI, Vol are in the tiles
-                    f"P(B/E) {fp(r_.prbe, False)}" if not pd.isna(r_.prbe) else "",
-                    f"B/A {fm(r_.bid)}/{fm(r_.ask)}",
-                    f"Sprd {r_.spread * 100:.1f}%" if not pd.isna(r_.spread) else ""] if x)
                 html(f'<div class="oh"><span><span class="rk">{label}</span> {fm(r_.strike)} '
                      f'<span class="{"c" if call else "p"}">{"CALL" if call else "PUT"}</span> <span class="mn">{mn}</span></span>'
                      f'<span class="cy">{fm(r_.p)} <small style="opacity:.6">{basis.lower()}</small></span></div>'
-                     f'<div class="ct">{cost}</div>{tiles(d, hl)}<div class="inf">{info}</div>')
+                     f'<div class="ct">{cost}</div>{tiles(d, hl)}')
                 item = {"k": r_.key, "sym": D["sym"], "exp": D["exp"], "type": "C" if call else "P",
                         "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
                         "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "sell": nn(r_.sell), "bid": nn(r_.bid),
@@ -584,7 +586,8 @@ with tab_scr:
                         "lam": nn(r_.lam), "volume": nn(r_.volume), "openInterest": nn(r_.openInterest),
                         "fee": fee, "at": int(time.time())}
                 on = r_.key in saved_keys
-                st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", on_click=toggle_save, args=(item,))
+                st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", type="tertiary",
+                          on_click=toggle_save, args=(item,))
 
         for r_ in focus.itertuples():
             st.caption("From Saved:")
