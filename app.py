@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+from curl_cffi import requests as creq  # installed with yfinance
 from scipy.stats import norm
 from streamlit_js_eval import streamlit_js_eval
 
@@ -27,6 +28,8 @@ TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
 MAX_PER_MIN, MAX_PER_HOUR = 20, 300   # app-wide Yahoo request caps
 BACKOFF = 180                         # pause (s) after Yahoo rate-limits the app
 RATE_FALLBACK = 0.04
+CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{}.json"  # free, no login
+YOPT_SKIP = 30 * 60                   # after Yahoo options fail, go straight to Cboe this long (s)
 INDEX = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XEO", "XND", "MRUT"}
 SYM_RE = re.compile(r"^[A-Z0-9.\-^]{1,12}$")
 LS_KEY = "oxr_saved"
@@ -193,18 +196,58 @@ def yahoo(key, fn, ttl, cost=1, ok=lambda v: True, what="no data"):
     return val, now, None
 
 
+def _cboe(sym):
+    """Cboe public delayed chain, all expiries in 1 request (fallback when Yahoo blocks options).
+    Returns ({exp: (calls, puts)}, spot)."""
+    s = "_" + sym.lstrip("^") if sym.lstrip("^") in INDEX else sym     # indices: _SPX
+    r = creq.get(CBOE_URL.format(s), impersonate="chrome", timeout=25)
+    r.raise_for_status()
+    d = r.json()["data"]
+    o = pd.DataFrame(d["options"])
+    col = lambda *ks: pd.to_numeric(next((o[k] for k in ks if k in o), pd.Series(np.nan, index=o.index)),
+                                    errors="coerce")
+    cs = (o["option"] if "option" in o else o["option_symbol"]).astype(str).str.replace(" ", "")
+    root = cs.str[:-15]                                    # OCC: ROOT + YYMMDD + C/P + strike*1000 (8)
+    ltd = pd.to_datetime(o.get("last_trade_time"), errors="coerce")
+    df = pd.DataFrame({
+        "contractSymbol": cs, "strike": pd.to_numeric(cs.str[-8:], errors="coerce") / 1000,
+        "bid": col("bid"), "ask": col("ask"), "lastPrice": col("last_trade_price", "last"),
+        "lastTradeDate": safe(lambda: ltd.dt.tz_localize(NY, ambiguous="NaT", nonexistent="NaT"), ltd),
+        "impliedVolatility": col("iv"), "openInterest": col("open_interest"), "volume": col("volume"),
+        "exp": pd.to_datetime(cs.str[-15:-9], format="%y%m%d", errors="coerce").dt.strftime("%Y-%m-%d"),
+        "cp": cs.str[-9]})
+    df = df[df["strike"].notna() & df["exp"].notna() & ~root.str[-1:].str.isdigit()]  # drop adjusted (NVO1)
+    part = lambda g, cp: g[g["cp"] == cp].drop(columns=["exp", "cp"]).sort_values("strike").reset_index(drop=True)
+    chains = {e: (part(g, "C"), part(g, "P")) for e, g in df.groupby("exp")}
+    return chains, num(d.get("current_price")) or num(d.get("close"))
+
+
+def _yopt_ok():
+    """False while Yahoo options are known to be blocked for this server."""
+    return time.time() >= _yahoo_state().get("yopt_off", 0)
+
+
 def _quote(sym):
-    """Expirations + 1y daily history (price, 1y HV, TTM dividends): 2 Yahoo requests."""
+    """Expirations + 1y daily history (price, 1y HV, TTM dividends): 2 Yahoo requests.
+    If Yahoo returns no options list, every chain comes from Cboe in 1 extra request."""
     t = yf.Ticker(ysym(sym))
-    exps = [e for e in t.options if e >= today().isoformat()]
+    exps = [e for e in (safe(lambda: t.options, ()) if _yopt_ok() else ()) if e >= today().isoformat()]
     h = t.history(period="1y", interval="1d", auto_adjust=True)
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
     price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
+    chains = None
+    if not exps:
+        chains, cp = safe(lambda: _cboe(sym), (None, None))
+        if chains:
+            exps = sorted(e for e in chains if e >= today().isoformat())
+            price = price or cp
+            _yahoo_state()["yopt_off"] = time.time() + YOPT_SKIP  # Yahoo failed but options exist
     ret = np.log(close / close.shift()).dropna()
     div = h["Dividends"] if "Dividends" in h else pd.Series(dtype=float)
     ttm = float(div[div.index > h.index[-1] - pd.Timedelta(days=365)].sum()) if len(div) else 0.0
     return {
+        "chains": chains, "src": "Cboe" if chains else "Yahoo",
         "name": safe(lambda: md.get("shortName") or md.get("longName")),
         "price": price,
         "chg": (price / close.iloc[-2] - 1) * 100 if price and len(close) > 1 else None,
@@ -217,9 +260,20 @@ def _quote(sym):
 
 
 def _chain(sym, exp):
-    oc = yf.Ticker(ysym(sym)).option_chain(exp)
-    u = oc.underlying or {}
-    return oc.calls, oc.puts, num(u.get("regularMarketPrice"))  # spot at chain time
+    """(calls, puts, spot at chain time, source): Yahoo, else Cboe."""
+    if _yopt_ok():
+        try:
+            oc = yf.Ticker(ysym(sym)).option_chain(exp)
+            if len(oc.calls) + len(oc.puts):
+                return oc.calls, oc.puts, num((oc.underlying or {}).get("regularMarketPrice")), "Yahoo"
+        except Exception as e:
+            if "RateLimit" in type(e).__name__ or "Too Many" in str(e):
+                raise
+    chains, cp = _cboe(sym)
+    if exp not in chains:
+        raise LookupError(f"no {exp} chain on Yahoo or Cboe.")
+    _yahoo_state()["yopt_off"] = time.time() + YOPT_SKIP
+    return *chains[exp], cp, "Cboe"
 
 
 def _rate():
@@ -244,13 +298,17 @@ def fetch(sym, exp=None, keep_exp=False, force=False):
         same = D is not None and D["sym"] == sym
         if not ((same or keep_exp) and exp in q["exps"]):
             exp = default_exp(q["exps"], ss.f_mindte)
-        (calls, puts, uspot), tc, n2 = yahoo(("c", sym, exp), lambda: _chain(sym, exp), ttl, cost=1,
-                                             ok=lambda v: len(v[0]) + len(v[1]) > 0, what="an empty option chain")
+        if q.get("chains"):  # Cboe: every expiry came with the quote
+            (calls, puts), uspot, src, tc, n2 = q["chains"][exp], None, "Cboe", tq, None
+        else:
+            (calls, puts, uspot, src), tc, n2 = yahoo(
+                ("c", sym, exp), lambda: _chain(sym, exp), ttl, cost=1,
+                ok=lambda v: len(v[0]) + len(v[1]) > 0, what="an empty option chain")
         try:
             rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
         except Exception:
             rate = RATE_FALLBACK
-        ss.data = dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"],
+        ss.data = dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"], src=src,
                        rate=rate, fetched=min(tq, tc), cached=min(tq, tc) < t0, note=n1 or n2)
         ss.err, ss.f_sym, ss.f_exp = None, sym, exp
         if not same:
@@ -542,7 +600,7 @@ with tab_scr:
         age = time.time() - D["fetched"]
         cached = " · reused from cache, tap Force fetch to refresh" if D.get("cached") else ""
         st.caption(f"{D['sym']} {D['exp']} ({dte(D['exp'])} DTE) · quote {q['asof'] or '—'} · "
-                   f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options ~15 min delayed{cached}")
+                   f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options via {D.get('src', 'Yahoo')}, ~15 min delayed{cached}")
         if D.get("note"):
             st.warning(D["note"])
         # expiry picker above the contracts; changing it loads that chain (12 h cache applies)
