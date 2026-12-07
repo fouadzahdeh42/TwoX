@@ -1,7 +1,7 @@
 """2X Option Ranker - Streamlit + yfinance.
 
-Data is fetched only when you tap Fetch. Yahoo calls are cached and rate-limited
-app-wide. Saved contracts persist in the browser's localStorage.
+Data is fetched only on user action. Yahoo results are reused app-wide for 12 h
+unless you tap Force fetch; calls are rate-limited. Saved contracts persist in localStorage.
 """
 import json
 import math
@@ -12,7 +12,6 @@ from collections import deque
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -23,7 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
 NY = ZoneInfo("America/New_York")
-TTL_OPEN, TTL_CLOSED = 120, 1800      # reuse Yahoo data this long (s): market open / closed
+TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
 MAX_PER_MIN, MAX_PER_HOUR = 20, 300   # app-wide Yahoo request caps
 BACKOFF = 180                         # pause (s) after Yahoo rate-limits the app
@@ -31,27 +30,31 @@ RATE_FALLBACK = 0.04
 INDEX = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XEO", "XND", "MRUT"}
 SYM_RE = re.compile(r"^[A-Z0-9.\-^]{1,12}$")
 LS_KEY = "oxr_saved"
-# label -> (column, ascending by default)
+# label -> (column, ascending by default, unit). Used for ranking and filters; "%" values are entered as percent.
 RANK = {
-    "2X Ann. (move to 2X ÷ √T)": ("ann2", True),
-    "2X / HV (σ needed)": ("z2", True),
-    "% to Double (Expiry)": ("need2", True),
-    "% to Breakeven (Expiry)": ("needbe", True),
-    "Sell Ann. Return (Bid)": ("sell", False),
-    "Moneyness (% OTM)": ("mny", True),
-    "Prob. of Breakeven (Expiry)": ("prbe", False),
-    "IV / HV Ratio": ("ivhv", True),
-    "Implied Volatility": ("iv", True),
-    "Delta |Δ|": ("absdelta", False),
-    "Premium": ("p", True),
-    "Strike": ("strike", True),
-    "Open Interest": ("openInterest", False),
-    "Volume": ("volume", False),
-    "Bid-Ask Spread %": ("spread", True),
+    "2X Ann. (move to 2X ÷ √T)": ("ann2", True, "%"),
+    "2X / HV (σ needed)": ("z2", True, "σ"),
+    "% to Double (Expiry)": ("need2", True, "%"),
+    "% to Breakeven (Expiry)": ("needbe", True, "%"),
+    "Sell Ann. Return (Bid)": ("sell", False, "%"),
+    "Moneyness (% OTM)": ("mny", True, "%"),
+    "Lambda |Λ|": ("abslam", False, "x"),
+    "Prob. of Breakeven (Expiry)": ("prbe", False, "%"),
+    "IV / HV Ratio": ("ivhv", True, "x"),
+    "Implied Volatility": ("iv", True, "%"),
+    "Delta |Δ|": ("absdelta", False, ""),
+    "Premium": ("p", True, "$"),
+    "Ask": ("ask", True, "$"),
+    "Bid": ("bid", False, "$"),
+    "Strike": ("strike", True, "$"),
+    "Open Interest": ("openInterest", False, ""),
+    "Volume": ("volume", False, ""),
+    "Volume / OI": ("voi", False, "x"),
+    "Bid-Ask Spread %": ("spread", True, "%"),
 }
-TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell", "ivhv": "iv", "iv": "iv",
-           "mny": "mny", "absdelta": "lam", "volume": "vo", "openInterest": "vo"}
-HIST_YRS = [1, 2, 3, 5, 10]  # monthly chart ranges (years)
+TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell", "bid": "sell", "ivhv": "iv",
+           "iv": "iv", "mny": "mny", "abslam": "lam", "absdelta": "lam", "volume": "vo", "openInterest": "vo",
+           "voi": "vo"}
 
 CSS = """<style>
 .st-key-ls{position:absolute!important;width:0;height:0;overflow:hidden}
@@ -105,11 +108,6 @@ def today():
 
 def user_tz():
     return safe(lambda: ZoneInfo(st.context.timezone)) or ZoneInfo("UTC")
-
-
-def market_open():
-    n = datetime.now(NY)
-    return n.weekday() < 5 and (9, 30) <= (n.hour, n.minute) < (16, 15)
 
 
 def years_to(exp):
@@ -183,31 +181,21 @@ def yahoo(key, fn, ttl, cost=1):
             raise Busy(f"Yahoo rate-limited the app; paused for {BACKOFF // 60} min.") from e
         raise
     with s["lock"]:
-        s["cache"] = {k: v for k, v in s["cache"].items() if now - v[0] < 3 * 3600}  # prune
+        keep = max(TTL_FETCH, TTL_RATE)
+        s["cache"] = {k: v for k, v in s["cache"].items() if now - v[0] < keep}  # prune
         s["cache"][key] = (now, val)
     return val, now, None
 
 
-def monthly(h):
-    """Daily OHLC -> monthly candles (tz-naive month-start index)."""
-    cols = ["Open", "High", "Low", "Close"]
-    if h.empty or not set(cols) <= set(h.columns):
-        return None
-    m = h[cols].resample("MS").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    if m.index.tz is not None:
-        m.index = m.index.tz_localize(None)
-    return m
-
-
 def _quote(sym):
-    """Expirations + 10y daily history (price, 1y HV, TTM dividends, monthly candles): 2 Yahoo requests."""
+    """Expirations + 1y daily history (price, 1y HV, TTM dividends): 2 Yahoo requests."""
     t = yf.Ticker(ysym(sym))
     exps = [e for e in t.options if e >= today().isoformat()]
-    h = t.history(period=f"{max(HIST_YRS)}y", interval="1d", auto_adjust=True)
+    h = t.history(period="1y", interval="1d", auto_adjust=True)
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
     price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
-    ret = np.log(close / close.shift()).dropna().iloc[-252:]  # 1y lookback for HV
+    ret = np.log(close / close.shift()).dropna()
     div = h["Dividends"] if "Dividends" in h else pd.Series(dtype=float)
     ttm = float(div[div.index > h.index[-1] - pd.Timedelta(days=365)].sum()) if len(div) else 0.0
     return {
@@ -219,7 +207,6 @@ def _quote(sym):
         "q": math.log1p(ttm / price) if price else 0.0,  # continuous dividend yield
         "asof": fmt_mkt_time(safe(lambda: md["regularMarketTime"])),
         "exps": exps,
-        "monthly": safe(lambda: monthly(h)),
     }
 
 
@@ -235,14 +222,15 @@ def _rate():
     return math.log1p(float(c.iloc[-1]) / 100)
 
 
-def fetch(sym, exp=None, keep_exp=False):
-    """User-triggered fetch (button callbacks only). keep_exp: use exp even for a new ticker."""
+def fetch(sym, exp=None, keep_exp=False, force=False):
+    """User-triggered fetch (callbacks only). keep_exp: use exp even for a new ticker.
+    Reuses anything fetched in the last 12 h unless force."""
     ss = st.session_state
     sym = str(sym or "").upper().strip().lstrip("$")
     if not SYM_RE.match(sym):
         ss.err = "Enter a valid ticker."
         return
-    ttl = TTL_OPEN if market_open() else TTL_CLOSED
+    ttl, t0 = (0 if force else TTL_FETCH), time.time()
     try:
         q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2)
         if not q["exps"] or not q["price"]:
@@ -257,7 +245,7 @@ def fetch(sym, exp=None, keep_exp=False):
         except Exception:
             rate = RATE_FALLBACK
         ss.data = dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"],
-                       rate=rate, fetched=min(tq, tc), note=n1 or n2)
+                       rate=rate, fetched=min(tq, tc), cached=min(tq, tc) < t0, note=n1 or n2)
         ss.err, ss.f_sym, ss.f_exp = None, sym, exp
         if not same:
             ss.focus = None
@@ -266,6 +254,8 @@ def fetch(sym, exp=None, keep_exp=False):
         ss.err = str(e)
     except Exception as e:
         ss.err = f"Couldn't load {sym}: {e}"
+    if ss.err and ss.get("data"):
+        ss.f_exp = ss.data["exp"]  # failed load: expiry picker back to what's shown
 
 
 # ---------- pricing (Black-Scholes-Merton with dividend yield q) ----------
@@ -369,9 +359,11 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0):
     cap = (S0 if call else K) - b
     with np.errstate(all="ignore"):
         df["sell"] = np.where(cap > 0, b / cap / T, np.nan)
-    df["absdelta"] = df["delta"].abs()
+    df["absdelta"], df["abslam"] = df["delta"].abs(), df["lam"].abs()
     df["ivhv"] = df["iv"] / hv if hv else np.nan
     df["spread"] = (ask - bid) / mid
+    df["bid"], df["ask"] = bid, ask                        # 0 quotes -> NaN for ranking/filters
+    df["voi"] = df["volume"] / df["openInterest"].where(df["openInterest"] > 0)
     return df
 
 
@@ -429,21 +421,6 @@ def tiles(d, hl):
             + t("mny", "MONEYNESS", fp(m), mtag)
             + t("vo", "VOL / OI", f"{fn(v)}/{fn(oi)}", voi)
             + '</div>')
-
-
-def price_chart(m):
-    """Compact monthly candlestick (~half a phone screen tall)."""
-    d = m.rename_axis("Month").reset_index()
-    up = alt.condition("datum.Close >= datum.Open", alt.value("#14c38e"), alt.value("#f26b7f"))
-    tip = [alt.Tooltip("Month:T", format="%b %Y")] + [alt.Tooltip(f"{c}:Q", format="$,.2f")
-                                                      for c in ("Open", "High", "Low", "Close")]
-    base = alt.Chart(d).encode(
-        x=alt.X("Month:T", title=None, axis=alt.Axis(format="%b %y", labelAngle=0, tickCount=5, grid=False)),
-        color=up, tooltip=tip)
-    wick = base.mark_rule().encode(y=alt.Y("Low:Q", title=None, scale=alt.Scale(zero=False),
-                                           axis=alt.Axis(format="$~s", tickCount=5)), y2="High:Q")
-    body = base.mark_bar(size=max(1, min(14, round(180 / max(len(d), 1))))).encode(y="Open:Q", y2="Close:Q")
-    return (wick + body).properties(height=240)
 
 
 def html(s):
@@ -504,17 +481,17 @@ with tab_scr:
     D = ss.get("data")
     with st.form("fetch_form", border=False):
         st.text_input("Ticker", key="f_sym")
-        if D:
-            st.selectbox("Expiration", D["q"]["exps"], key="f_exp",
-                         format_func=lambda e: f"{date.fromisoformat(e):%b %d, %Y} · {dte(e)} DTE")
-        st.form_submit_button("Fetch", type="primary", width="stretch",
-                              on_click=lambda: fetch(ss.f_sym, ss.get("f_exp")))
+        with st.container(horizontal=True):
+            st.form_submit_button("Fetch", type="primary", width="stretch",
+                                  on_click=lambda: fetch(ss.f_sym, ss.get("f_exp")))
+            st.form_submit_button("Force fetch", width="stretch", help="Skip the 12 h cache and reload from Yahoo",
+                                  on_click=lambda: fetch(ss.f_sym, ss.get("f_exp"), force=True))
     # all view inputs live here (outside the form so changes apply instantly)
     with st.expander("Settings"):
         typ = st.radio("Option type", ["Calls", "Puts"], horizontal=True, key="w_type")
         basis = st.radio("Price basis", ["Ask", "Mid", "Bid", "Last"], horizontal=True, key="w_basis")
         rank = st.selectbox("Rank by", list(RANK), key="w_rank")
-        col, asc_default = RANK[rank]
+        col, asc_default, _ = RANK[rank]
         order = st.radio("Order", ["Asc", "Desc"], index=0 if asc_default else 1, horizontal=True,
                          key=f"w_ord_{rank}")
         mny = st.radio("Moneyness", ["All", "OTM", "ITM"], horizontal=True, key="w_mny")
@@ -523,6 +500,23 @@ with tab_scr:
         fee = st.number_input("Fee per contract ($, each side)", 0.0, 100.0, step=0.5, key="w_fee")
         n = st.select_slider("Show", [20, 50, 100, "All"], value=20, key="w_n")
         st.number_input("Default min days to expiry", 0, 2000, key="f_mindte")
+    # filters on any ranked value/ratio: (column, min, max) in raw units
+    flt = []
+    with st.expander("Filters"):
+        fsel = st.multiselect("Filter on", list(RANK), key="w_fsel", placeholder="Choose values…")
+        for lbl in fsel:
+            c, _, u = RANK[lbl]
+            k = 100 if u == "%" else 1                         # % entered as percent
+            step = 0.05 if c == "absdelta" else {"$": 0.5, "x": 0.1, "σ": 0.1}.get(u, 1.0)
+            unit = f" ({u})" if u else ""
+            st.markdown(f"**{lbl}**")
+            with st.container(horizontal=True):
+                lo = st.number_input(f"Min{unit}", value=None, step=step, key=f"flt_lo_{c}")
+                hi = st.number_input(f"Max{unit}", value=None, step=step, key=f"flt_hi_{c}")
+            if lo is not None or hi is not None:
+                flt.append((c, None if lo is None else lo / k, None if hi is None else hi / k))
+        if fsel:
+            st.caption("Blank = no limit. Contracts missing that value are excluded.")
     if ss.get("err"):
         st.error(ss.err)
     if not D:
@@ -540,10 +534,15 @@ with tab_scr:
         st.caption(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'} · {qtxt} · Rate {r * 100:.2f}% · "
                    f"Fwd at expiry {fm(F)}")
         age = time.time() - D["fetched"]
+        cached = " · reused from cache, tap Force fetch to refresh" if D.get("cached") else ""
         st.caption(f"{D['sym']} {D['exp']} ({dte(D['exp'])} DTE) · quote {q['asof'] or '—'} · "
-                   f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options ~15 min delayed")
+                   f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options ~15 min delayed{cached}")
         if D.get("note"):
             st.warning(D["note"])
+        # expiry picker above the contracts; changing it loads that chain (12 h cache applies)
+        st.selectbox("Expiration", q["exps"], key="f_exp",
+                     format_func=lambda e: f"{date.fromisoformat(e):%b %d, %Y} · {dte(e)} DTE",
+                     on_change=lambda: fetch(ss.data["sym"], ss.f_exp))
 
         call = typ == "Calls"
         sm = smile(D["calls"], D["puts"], S0, T, r, qe)
@@ -554,18 +553,17 @@ with tab_scr:
             rows = rows[rows["p"].notna()]
         if mny != "All":
             rows = rows[rows["itm"] == (mny == "ITM")]
+        for c, lo, hi in flt:  # NaN fails any set bound
+            if lo is not None:
+                rows = rows[rows[c] >= lo]
+            if hi is not None:
+                rows = rows[rows[c] <= hi]
         rows = rows.sort_values([col, "strike"], ascending=[order == "Asc", True], na_position="last")
-        mh = q.get("monthly")
-        if mh is not None and len(mh):
-            with st.expander("Monthly price history"):  # collapsed by default
-                yrs = st.segmented_control("Range", HIST_YRS, default=5, required=True, key="w_hist",
-                                           format_func=lambda y: f"{y}Y", label_visibility="collapsed")
-                mr = mh[mh.index > mh.index[-1] - pd.DateOffset(years=yrs)]
-                st.caption(f"{mr.index[0]:%b %Y} – {mr.index[-1]:%b %Y} · {len(mr)} months")
-                st.altair_chart(price_chart(mr), width="stretch")
-        st.caption(f"{len(rows)} contracts · {basis} price")
+        nf = f" · {len(flt)} filter{'s' if len(flt) > 1 else ''}" if flt else ""
+        st.caption(f"{len(rows)} contracts · {basis} price{nf}")
         if rows.empty:
-            st.info("No contracts. Try another expiry, the Last price basis (Yahoo often shows 0 bid/ask when closed), or All.")
+            st.info("No contracts. Try another expiry, loosen filters, the Last price basis "
+                    "(Yahoo often shows 0 bid/ask when closed), or All.")
         saved_keys = {x["k"] for x in ss.saved}
         hl = TILE_OF.get(col)
 
