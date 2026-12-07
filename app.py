@@ -50,7 +50,8 @@ RANK = {
     "Bid-Ask Spread %": ("spread", True),
 }
 TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell", "ivhv": "iv", "iv": "iv",
-           "mny": "mny"}
+           "mny": "mny", "absdelta": "lam", "volume": "vo", "openInterest": "vo"}
+HIST_YRS = [1, 2, 3, 5, 10]  # monthly chart ranges (years)
 
 CSS = """<style>
 .st-key-ls{position:absolute!important;width:0;height:0;overflow:hidden}
@@ -61,8 +62,7 @@ CSS = """<style>
 .mn{font-size:.7em;padding:1px 5px;border-radius:6px;border:1px solid rgba(128,128,128,.4);opacity:.8}
 .ct{font-size:.72em;opacity:.6;font-family:monospace;text-align:right}
 .tg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:8px 0 6px}
-.tl.m{grid-column:2}
-@media (max-width:330px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}.tl.m{grid-column:auto}}
+@media (max-width:330px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:4px 6px;font-family:monospace;min-width:0}
 .tl.hl{border-color:#14c38e;background:rgba(20,195,142,.08)}
 .tl small{display:block;opacity:.65;font-size:.72em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -194,10 +194,10 @@ def monthly(h):
 
 
 def _quote(sym):
-    """Expirations + 5y daily history (price, 1y HV, TTM dividends, monthly candles): 2 Yahoo requests."""
+    """Expirations + 10y daily history (price, 1y HV, TTM dividends, monthly candles): 2 Yahoo requests."""
     t = yf.Ticker(ysym(sym))
     exps = [e for e in t.options if e >= today().isoformat()]
-    h = t.history(period="5y", interval="1d", auto_adjust=True)
+    h = t.history(period=f"{max(HIST_YRS)}y", interval="1d", auto_adjust=True)
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
     price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
@@ -353,6 +353,7 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0):
         sq = sig * np.sqrt(T)
         d1 = (np.log(S0 / K) + (r - q + sig ** 2 / 2) * T) / sq
         df["delta"] = np.exp(-q * T) * (norm.cdf(d1) - (0 if call else 1))
+        df["lam"] = df["delta"] * S0 / df["p"]             # lambda (elasticity): option % move per 1% spot
         F = S0 * np.exp((r - q) * T)                       # dividend-adjusted forward
         above = lambda X: norm.cdf((np.log(F / X) - sig ** 2 * T / 2) / sq)  # P(S_T > X)
         df["prbe"] = above(be) if call else np.where(be > 0, 1 - above(be), 0.0)
@@ -385,9 +386,13 @@ def fm(x):
 
 
 def fn(x):
+    """Compact count: 999, 1.2k, 12k, 1.2M."""
     if x is None or pd.isna(x):
         return "—"
-    return f"{x / 1e3:.1f}k" if x >= 1e3 else f"{x:.0f}"
+    for d, s in ((1e6, "M"), (1e3, "k")):
+        if x >= d:
+            return f"{x / d:.{0 if x >= 10 * d else 1}f}{s}"
+    return f"{x:.0f}"
 
 
 def nn(x, nd=4):
@@ -396,14 +401,15 @@ def nn(x, nd=4):
 
 
 def tiles(d, hl):
-    """Grid: row 1 = 2X metrics, row 2 = B/E, sell yield, IV/HV, row 3 = moneyness (under Sell).
+    """3x3 grid: row 1 = 2X metrics, row 2 = B/E, sell yield, IV/HV, row 3 = lambda, moneyness, vol/OI.
     Missing keys (old saves) show —."""
     g = lambda k: d.get(k)
     ok = lambda x: x is not None and not pd.isna(x)
-    t = lambda i, lbl, v, s, c="": (f'<div class="tl{" hl" if hl == i else ""}{c}"><small>{lbl}</small>'
-                                     f'<b>{v}</b><small>{s}</small></div>')
-    m = g("mny")
+    t = lambda i, lbl, v, s: (f'<div class="tl{" hl" if hl == i else ""}"><small>{lbl}</small>'
+                              f'<b>{v}</b><small>{s}</small></div>')
+    m, lam, v, oi = g("mny"), g("lam"), g("volume"), g("openInterest")
     mtag = "—" if not ok(m) else "ATM" if abs(m) <= 0.01 else "ITM" if m < 0 else "OTM"
+    voi = f"V/OI {v / oi:.2f}" if ok(v) and ok(oi) and oi > 0 else "V/OI —"
     return ('<div class="tg">'
             + t("2x", "% TO 2X", fp(g("to2")), "@ " + fm(g("t2")))
             + t("ann", "2X ANN", fp(g("ann2")), "÷√T, log")
@@ -412,7 +418,10 @@ def tiles(d, hl):
             + t("sell", "SELL ANN", fp(g("sell"), False), "bid " + fm(g("bid")))
             + t("iv", "IV / HV", f"{g('ivhv'):.2f}x" if ok(g("ivhv")) else "—",
                 f"IV {g('iv') * 100:.1f}%" if ok(g("iv")) else "IV —")
-            + t("mny", "MONEYNESS", fp(m), mtag, " m")
+            + t("lam", "LAMBDA Λ", f"{lam:.1f}x" if ok(lam) else "—",
+                f"Δ {g('delta'):.2f}" if ok(g("delta")) else "Δ —")
+            + t("mny", "MONEYNESS", fp(m), mtag)
+            + t("vo", "VOL / OI", f"{fn(v)}/{fn(oi)}", voi)
             + '</div>')
 
 
@@ -427,7 +436,7 @@ def price_chart(m):
         color=up, tooltip=tip)
     wick = base.mark_rule().encode(y=alt.Y("Low:Q", title=None, scale=alt.Scale(zero=False),
                                            axis=alt.Axis(format="$~s", tickCount=5)), y2="High:Q")
-    body = base.mark_bar(size=max(2, min(8, 260 // max(len(d), 1)))).encode(y="Open:Q", y2="Close:Q")
+    body = base.mark_bar(size=max(1, min(14, round(180 / max(len(d), 1))))).encode(y="Open:Q", y2="Close:Q")
     return (wick + body).properties(height=240)
 
 
@@ -543,7 +552,11 @@ with tab_scr:
         mh = q.get("monthly")
         if mh is not None and len(mh):
             with st.expander("Monthly price history"):  # collapsed by default
-                st.altair_chart(price_chart(mh), width="stretch")
+                yrs = st.segmented_control("Range", HIST_YRS, default=5, required=True, key="w_hist",
+                                           format_func=lambda y: f"{y}Y", label_visibility="collapsed")
+                mr = mh[mh.index > mh.index[-1] - pd.DateOffset(years=yrs)]
+                st.caption(f"{mr.index[0]:%b %Y} – {mr.index[-1]:%b %Y} · {len(mr)} months")
+                st.altair_chart(price_chart(mr), width="stretch")
         st.caption(f"{len(rows)} contracts · {basis} price")
         if rows.empty:
             st.info("No contracts. Try another expiry, the Last price basis (Yahoo often shows 0 bid/ask when closed), or All.")
@@ -555,10 +568,9 @@ with tab_scr:
             with st.container(border=True):
                 mn = "ATM" if r_.atm else "ITM" if r_.itm else "OTM"
                 cost = f"${r_.p * 100 + fee:,.0f}/ct incl. fee" if not pd.isna(r_.p) else "no quote"
-                info = " · ".join(x for x in [
-                    f"Δ {r_.delta:.2f}" if not pd.isna(r_.delta) else "",
+                info = " · ".join(x for x in [  # Δ, OI, Vol are in the tiles
                     f"P(B/E) {fp(r_.prbe, False)}" if not pd.isna(r_.prbe) else "",
-                    f"OI {fn(r_.openInterest)}", f"Vol {fn(r_.volume)}", f"B/A {fm(r_.bid)}/{fm(r_.ask)}",
+                    f"B/A {fm(r_.bid)}/{fm(r_.ask)}",
                     f"Sprd {r_.spread * 100:.1f}%" if not pd.isna(r_.spread) else ""] if x)
                 html(f'<div class="oh"><span><span class="rk">{label}</span> {fm(r_.strike)} '
                      f'<span class="{"c" if call else "p"}">{"CALL" if call else "PUT"}</span> <span class="mn">{mn}</span></span>'
@@ -568,8 +580,9 @@ with tab_scr:
                         "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
                         "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "sell": nn(r_.sell), "bid": nn(r_.bid),
                         "prbe": nn(r_.prbe), "iv": nn(r_.iv), "ivhv": nn(r_.ivhv), "delta": nn(r_.delta),
-                        "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "mny": nn(r_.mny), "fee": fee,
-                        "at": int(time.time())}
+                        "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "mny": nn(r_.mny),
+                        "lam": nn(r_.lam), "volume": nn(r_.volume), "openInterest": nn(r_.openInterest),
+                        "fee": fee, "at": int(time.time())}
                 on = r_.key in saved_keys
                 st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", on_click=toggle_save, args=(item,))
 
@@ -585,6 +598,7 @@ with tab_scr:
                    "2X Ann = ln(2x level / spot) ÷ √T (years), annualized like volatility so expiries compare; "
                    "2X/HV = that ÷ 1y HV = σ-moves needed. "
                    "Moneyness = % OTM (calls K/S − 1, puts 1 − K/S; negative = ITM). "
+                   "Lambda Λ = Δ × spot ÷ premium (option % move per 1% move in the stock). "
                    "IV solved from mid (OTM side per strike) with Black-Scholes-Merton using the T-bill rate and "
                    "trailing dividend yield, or the parity forward for indices (European approx.). "
                    "Sell Ann = net (bid − f) ÷ (spot − net) for calls (covered) or ÷ (strike − net) for puts "
@@ -615,8 +629,7 @@ with tab_sav:
                      f'<span class="{"c" if C else "p"}">{"CALL" if C else "PUT"}</span></span>'
                      f'<span class="cy">{fm(s["p"])} <small style="opacity:.6">{s["basis"].lower()}</small></span></div>'
                      f'<div class="inf">{date.fromisoformat(s["exp"]):%b %d, %Y} ({"expired" if d < 0 else f"{d}d"}) · '
-                     f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"], user_tz()):%b %d}'
-                     f'{" · Δ " + format(s["delta"], ".2f") if s.get("delta") is not None else ""}</div>'
+                     f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"], user_tz()):%b %d}</div>'
                      f'{tiles(s, None)}')
                 c1, c2 = st.columns(2)
                 c1.button("Open in Screener", key=f"op_{s['k']}", on_click=open_saved, args=(s,), width="stretch")
