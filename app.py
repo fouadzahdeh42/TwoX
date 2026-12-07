@@ -528,7 +528,9 @@ def compare_html(a, b):
     sub = lambda s: f"<small>{s}</small>"
     pc = lambda v: f"{v * 100:.1f}%" if ok(v) else "—"  # 1 decimal so close values don't look tied
     tag = lambda m: "—" if not ok(m) else "ATM" if abs(m) <= 0.01 else "ITM" if m < 0 else "OTM"
+    days = lambda x: "expired" if dte(x["exp"]) < 0 else f"{dte(x['exp'])}d"
     rows = [  # label, value compared, cell html, better: -1 lower, +1 higher, 0 no winner
+        ("DTE", lambda x: dte(x["exp"]), lambda x: days(x) + sub(f"{date.fromisoformat(x['exp']):%b %d '%y}"), 0),
         ("Premium", g("p"), lambda x: fm(x.get("p")) + sub(x.get("basis", "").lower()), 0),
         ("% to 2X", need("to2"), lambda x: fp(x.get("to2")) + sub("@ " + fm(x.get("t2"))), -1),
         ("2X Ann", g("ann2"), lambda x: fp(x.get("ann2")), -1),
@@ -543,6 +545,9 @@ def compare_html(a, b):
         ("Vol / OI", g("openInterest"), lambda x: f'{fn(x.get("volume"))}/{fn(x.get("openInterest"))}', 1),
         ("Spot at save", g("spot"), lambda x: fm(x.get("spot")) + sub(f"{datetime.fromtimestamp(x['at'], user_tz()):%b %d}"), 0),
     ]
+    if a["type"] == b["type"] == "P":  # two puts: seller view only; richer IV/HV is better for the seller
+        by = {r[0]: r for r in rows}
+        rows = [by["DTE"], by["Sell Ann"], by["Moneyness"], by["IV / HV"][:3] + (1,), by["Vol / OI"]]
 
     def head(x):
         C, d = x["type"] == "C", dte(x["exp"])
@@ -779,7 +784,9 @@ with tab_sav:
                               placeholder="Pick 2 saved contracts…")
         if len(pick) == 2:
             html(compare_html(by_k[pick[0]], by_k[pick[1]]))
-            st.caption("Values as of when each was saved. Green = better by the app's ranking direction.")
+            puts = all(by_k[k]["type"] == "P" for k in pick)
+            st.caption("Values as of when each was saved. Green = better " +
+                       ("for a put seller." if puts else "by the app's ranking direction."))
         elif pick:
             st.caption("Pick one more, or tap ⇄ Compare on a card.")
         sort = st.selectbox("Sort", ["2X / HV", "2X Ann.", "Recently saved", "% to Double", "Sell Ann.",
