@@ -22,7 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
-VERSION = "1.0.2"                     # bump on each change
+VERSION = "1.1.0"                     # bump on each change
 NY = ZoneInfo("America/New_York")
 TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
@@ -31,6 +31,9 @@ BACKOFF = 180                         # pause (s) after Yahoo rate-limits the ap
 RATE_FALLBACK = 0.04
 CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/{}.json"  # free, no login
 YOPT_SKIP = 30 * 60                   # after Yahoo options fail, go straight to Cboe this long (s)
+CBOE_MIN_AGE = 5 * 60                 # never re-download a ticker from Cboe sooner, even on Force fetch (s)
+CBOE_PER_MIN, CBOE_PER_HOUR = 6, 60   # app-wide Cboe request caps
+CBOE_BACKOFF = 30 * 60                # pause (s) after Cboe refuses (403/429)
 INDEX = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XEO", "XND", "MRUT"}
 SYM_RE = re.compile(r"^[A-Z0-9.\-^]{1,12}$")
 LS_KEY = "oxr_saved"
@@ -161,6 +164,15 @@ def quote_time(ts):
     return datetime(d.year, d.month, d.day, 16, tzinfo=NY)
 
 
+def settled(ts):
+    """True if data fetched at ts can't have changed: market closed now and ts came >= 30 min after the
+    last close (delayed quotes final). Holidays ignored (just refetches)."""
+    now = datetime.now(NY)
+    if now.weekday() < 5 and (9, 30) <= (now.hour, now.minute) < (16, 0):
+        return False
+    return ts >= (quote_time(now.timestamp()) + timedelta(minutes=30)).timestamp()
+
+
 def years_to(exp, at=None):
     """Time to expiry (years) from `at` (default now) to 4pm ET on expiry day."""
     end = datetime.fromisoformat(exp).replace(hour=16, tzinfo=NY)
@@ -278,24 +290,62 @@ def _cboe(sym):
     return chains, num(d.get("current_price")) or num(d.get("close"))
 
 
+def _cboe_get(sym, max_age):
+    """(fetched_at, chains, spot) for sym. One Cboe download serves every expiry and is reused while younger
+    than max_age (never under CBOE_MIN_AGE) or while the market stays closed. App-wide caps; backoff on refusal."""
+    s, now = _yahoo_state(), time.time()
+    with s["lock"]:
+        c = s.setdefault("cboe", {})
+        hit = c.get(sym)
+        if hit and (now - hit[0] < max(max_age, CBOE_MIN_AGE) or settled(hit[0])):
+            return hit
+        log = s.setdefault("cboe_log", deque())
+        while log and now - log[0] > 3600:
+            log.popleft()
+        if now < s.get("cboe_block", 0):
+            why = f"Cboe refused recently; paused {(s['cboe_block'] - now) / 60:.0f} more min."
+        elif sum(1 for t in log if now - t < 60) >= CBOE_PER_MIN or len(log) >= CBOE_PER_HOUR:
+            why = "Cboe request limit reached; wait a minute."
+        else:
+            why = None
+            log.append(now)
+    if why:
+        if hit and now - hit[0] < TTL_FETCH:  # older data beats none
+            return hit
+        raise Busy(why)
+    try:
+        chains, cp = _cboe(sym)
+    except Exception as e:
+        if re.match(r"HTTP (403|429)", str(e)):  # refused: stop asking for a while
+            with s["lock"]:
+                s["cboe_block"] = time.time() + CBOE_BACKOFF
+        raise
+    with s["lock"]:
+        s["cboe"] = {k: v for k, v in s["cboe"].items() if now - v[0] < TTL_FETCH}  # prune
+        s["cboe"][sym] = (now, chains, cp)
+    return now, chains, cp
+
+
 def _yopt_ok():
     """False while Yahoo options are known to be blocked for this server."""
     return time.time() >= _yahoo_state().get("yopt_off", 0)
 
 
-def _quote(sym):
+def _quote(sym, ttl=TTL_FETCH):
     """Expirations + 1y daily history (price, 1y HV, TTM dividends): 2 Yahoo requests.
-    If Yahoo returns no options list, every chain comes from Cboe in 1 extra request."""
+    If Yahoo returns no options list, every chain comes from Cboe in 1 extra request (cached, see _cboe_get)."""
     t = yf.Ticker(ysym(sym))
     exps = [e for e in (safe(lambda: t.options, ()) if _yopt_ok() else ()) if e >= today().isoformat()]
     h = t.history(period="1y", interval="1d", auto_adjust=True)
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
     price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
-    chains, cerr = None, None
+    chains, cerr, tcb = None, None, None
     if not exps:
         try:
-            chains, cp = _cboe(sym)
+            tcb, chains, cp = _cboe_get(sym, ttl)
+        except Busy:
+            raise
         except Exception as e:  # keep the reason for the error message
             cerr = f"{type(e).__name__}: {str(e)[:150]}"
         if chains:
@@ -315,7 +365,7 @@ def _quote(sym):
     if len(close) > 1:
         prev = close.iloc[-1] if mday and close.index[-1].date() < mday else close.iloc[-2]
     return {
-        "chains": chains, "src": "Cboe" if chains else "Yahoo",
+        "chains": chains, "src": "Cboe" if chains else "Yahoo", "tc": tcb if chains else None,
         "name": safe(lambda: md.get("shortName") or md.get("longName")),
         "price": price,
         "chg": (price / prev - 1) * 100 if price and prev else None,
@@ -328,21 +378,21 @@ def _quote(sym):
     }
 
 
-def _chain(sym, exp):
-    """(calls, puts, spot at chain time, source): Yahoo, else Cboe."""
+def _chain(sym, exp, ttl=TTL_FETCH):
+    """(calls, puts, spot at chain time, source, fetched_at): Yahoo, else Cboe (cached, all expiries)."""
     if _yopt_ok():
         try:
             oc = yf.Ticker(ysym(sym)).option_chain(exp)
             if len(oc.calls) + len(oc.puts):
-                return oc.calls, oc.puts, num((oc.underlying or {}).get("regularMarketPrice")), "Yahoo"
+                return oc.calls, oc.puts, num((oc.underlying or {}).get("regularMarketPrice")), "Yahoo", time.time()
         except Exception as e:
             if "RateLimit" in type(e).__name__ or "Too Many" in str(e):
                 raise
-    chains, cp = _cboe(sym)
+    tcb, chains, cp = _cboe_get(sym, ttl)
     if exp not in chains:
         raise LookupError(f"no {exp} chain on Yahoo or Cboe.")
     _yahoo_state()["yopt_off"] = time.time() + YOPT_SKIP
-    return *chains[exp], cp, "Cboe"
+    return *chains[exp], cp, "Cboe", tcb
 
 
 def _rate():
@@ -357,7 +407,7 @@ def load_data(sym, exp=None, force=False, mindte=180, force_chain=None):
     else the first expiry with >= mindte days. Returns the data dict."""
     ttl, t0 = (0 if force else TTL_FETCH), time.time()
     ttl_c = 0 if (force if force_chain is None else force_chain) else TTL_FETCH
-    q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2,
+    q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym, ttl), ttl, cost=2,
                       ok=lambda v: bool(v["exps"]) and bool(v["price"]), what="no options list or price")
     exps = live_exps(q["exps"])
     if not exps:
@@ -365,10 +415,10 @@ def load_data(sym, exp=None, force=False, mindte=180, force_chain=None):
     if exp not in exps:
         exp = default_exp(exps, mindte)
     if q.get("chains"):  # Cboe: every expiry came with the quote
-        (calls, puts), uspot, src, tc, n2 = q["chains"][exp], None, "Cboe", tq, None
-    else:
-        (calls, puts, uspot, src), tc, n2 = yahoo(
-            ("c", sym, exp), lambda: _chain(sym, exp), ttl_c, cost=1,
+        (calls, puts), uspot, src, tc, n2 = q["chains"][exp], None, "Cboe", q.get("tc") or tq, None
+    else:  # tc = when the chain itself was downloaded (a Cboe download can be reused)
+        (calls, puts, uspot, src, tc), _, n2 = yahoo(
+            ("c", sym, exp), lambda: _chain(sym, exp, ttl_c), ttl_c, cost=1,
             ok=lambda v: len(v[0]) + len(v[1]) > 0, what="an empty option chain")
     try:
         rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
@@ -931,6 +981,7 @@ def clear_all_cache():
     s = _yahoo_state()
     with s["lock"]:
         s["cache"].clear()
+        s.get("cboe", {}).clear()  # Cboe caps and backoff still hold
         s["yopt_off"] = 0
     st.cache_data.clear()
 
@@ -1036,7 +1087,9 @@ with tab_scr:
             sp(f"Rate {r * 100:.2f}%", "Risk-free rate: 13-week T-bill yield"),
             sp(f"Fwd at expiry {fm(F)}", "Forward price at expiry: spot grown at rate minus dividend yield")]) + "</div>")
         age = time.time() - D["fetched"]
-        cached = " · reused from cache, tap Force fetch to refresh" if D.get("cached") else ""
+        cached = "" if not D.get("cached") else (
+            " · reused from cache (Cboe refreshes ≥5 min apart, not while market closed)" if D.get("src") == "Cboe"
+            else " · reused from cache, tap Force fetch to refresh")
         st.caption(f"{D['sym']} {D['exp']} ({dte(D['exp'])} DTE) · quote {q['asof'] or '—'} · "
                    f"fetched {local_time(D['fetched'])} ({age / 60:.0f} min ago) · options via {D.get('src', 'Yahoo')}, ~15 min delayed{cached}")
         if D.get("note"):
