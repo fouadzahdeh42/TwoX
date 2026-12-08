@@ -39,8 +39,14 @@ RANK = {
     "2X / HV (σ needed)": ("z2", True, "σ"),
     "% to Double (Expiry)": ("need2", True, "%"),
     "% to Breakeven (Expiry)": ("needbe", True, "%"),
-    "Sell Ann. Return (Bid)": ("sell", False, "%"),
-    "Moneyness (% OTM)": ("mny", True, "%"),
+    "Sell Ann. Return (Bid)": ("sell", False, "%"),     # on budget when that switch is on
+    "Moneyness (% OTM)": ("mny", False, "%"),          # Desc: most OTM first
+    "σ OTM (std devs)": ("sigotm", False, "σ"),
+    "P(Expire Worthless)": ("pw", False, "%"),
+    "Price / HV Fair": ("fair", True, "x"),
+    "IV / HV20": ("ivhv20", True, "x"),
+    "Skew (IV / ATM IV)": ("skew", True, "x"),
+    "Theta / Day (% of price)": ("thp", True, "%"),
     "Lambda |Λ|": ("abslam", False, "x"),
     "Prob. of Breakeven (Expiry)": ("prbe", False, "%"),
     "IV / HV Ratio": ("ivhv", True, "x"),
@@ -55,7 +61,22 @@ RANK = {
     "Volume / OI": ("voi", False, "x"),
     "Bid-Ask Spread %": ("spread", True, "%"),
 }
+# Mode presets (flt: {RANK label: (min, max)}, % as percent). Bid price basis = sell side: credit + return on budget
+MODES = {
+    "Sell puts": dict(type="Puts", basis="Bid", mny="OTM", mindte=7, rank="Moneyness (% OTM)",
+                      order="Desc", flt={"Bid": (0.05, None), "Sell Ann. Return (Bid)": (20.0, None)}),
+    "Buy calls": dict(type="Calls", basis="Ask", mny="All", mindte=180,
+                      rank="2X Ann. (move to 2X ÷ √T)", order="Asc", flt={}),
+    "Covered calls": dict(type="Calls", basis="Bid", mny="OTM", mindte=7, rank="Moneyness (% OTM)",
+                          order="Desc", flt={"Bid": (0.05, None), "Sell Ann. Return (Bid)": (20.0, None)}),
+    "Buy puts": dict(type="Puts", basis="Ask", mny="All", mindte=180,
+                     rank="2X Ann. (move to 2X ÷ √T)", order="Asc", flt={}),
+}
+BUDGET0 = 5000  # default budget ($) for return-on-budget
+CMP_MAX = 6     # most saved contracts compared at once
 TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell", "bid": "sell", "ivhv": "iv",
+           "sigotm": "sig", "pw": "pw", "fair": "fair", "ivhv20": "iv20", "skew": "skew", "thp": "th", "prbe": "prbe",
+           "spread": "spread",
            "iv": "iv", "mny": "mny", "abslam": "lam", "absdelta": "lam", "volume": "vo", "openInterest": "vo",
            "voi": "vo"}
 
@@ -68,6 +89,10 @@ CSS = """<style>
 .mn{font-size:.7em;padding:1px 5px;border-radius:6px;border:1px solid rgba(128,128,128,.4);opacity:.8}
 .ct{font-size:.72em;opacity:.6;font-family:monospace;text-align:right}
 .tg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin:4px 0 0}
+/* two tile pages side by side; swipe sideways, next page peeks in */
+.tp{display:flex;gap:6px;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;
+    scrollbar-width:thin;margin:4px 0 0}
+.tp>.tg{flex:0 0 calc(100% - 16px);scroll-snap-align:start;margin:0}
 @media (max-width:330px){.tg{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .tl{border:1px solid rgba(128,128,128,.25);border-radius:10px;padding:2px 6px;font-family:monospace;min-width:0;line-height:1.3}
 /* compact contract card: tight padding, Save button overlaid on the cost row */
@@ -80,12 +105,16 @@ CSS = """<style>
 .tl small{display:block;opacity:.65;font-size:.72em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tl b{display:block;font-size:.95em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .inf{font-family:monospace;font-size:.75em;opacity:.75}
+.cap{font-size:.875rem;opacity:.6;margin:-.25rem 0 .25rem}
+[title]{cursor:help}
 /* saved-contract comparison table */
+.cmpw{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .cmp{width:100%;table-layout:fixed;border-collapse:collapse;font-family:monospace;font-size:.85em;margin:0}
 .cmp th,.cmp td{padding:3px 5px;border:0;border-bottom:1px solid rgba(128,128,128,.2);text-align:right;vertical-align:top}
-.cmp th:first-child,.cmp td:first-child{width:30%;text-align:left;opacity:.7}
+.cmp th:first-child,.cmp td:first-child{width:84px;text-align:left;opacity:.7}
 .cmp td small,.cmp th small{display:block;opacity:.6;font-size:.8em;font-weight:400}
 .cmp td.w{color:#14c38e;font-weight:700;background:rgba(20,195,142,.08)}
+.cmp td.l{color:#f26b7f;font-weight:700;background:rgba(242,107,127,.08)}
 </style>"""
 
 
@@ -280,6 +309,7 @@ def _quote(sym):
         "price": price,
         "chg": (price / prev - 1) * 100 if price and prev else None,
         "hv": float(ret.std() * math.sqrt(252)) if len(ret) >= 20 else None,  # 1y lookback
+        "hv20": float(ret.iloc[-20:].std() * math.sqrt(252)) if len(ret) >= 20 else None,  # last 20 sessions
         "div_ttm": ttm,
         "q": math.log1p(ttm / price) if price else 0.0,  # continuous dividend yield
         "asof": fmt_mkt_time(safe(lambda: md["regularMarketTime"])),
@@ -310,38 +340,45 @@ def _rate():
     return math.log1p(float(c.iloc[-1]) / 100)
 
 
+def load_data(sym, exp=None, force=False, mindte=180, force_chain=None):
+    """Quote + chain for sym via the cached, rate-limited gateway (12 h reuse unless force).
+    force_chain (default = force) refetches just the chain. Uses exp if it is still listed,
+    else the first expiry with >= mindte days. Returns the data dict."""
+    ttl, t0 = (0 if force else TTL_FETCH), time.time()
+    ttl_c = 0 if (force if force_chain is None else force_chain) else TTL_FETCH
+    q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2,
+                      ok=lambda v: bool(v["exps"]) and bool(v["price"]), what="no options list or price")
+    exps = live_exps(q["exps"])
+    if not exps:
+        raise LookupError("no upcoming expirations.")
+    if exp not in exps:
+        exp = default_exp(exps, mindte)
+    if q.get("chains"):  # Cboe: every expiry came with the quote
+        (calls, puts), uspot, src, tc, n2 = q["chains"][exp], None, "Cboe", tq, None
+    else:
+        (calls, puts, uspot, src), tc, n2 = yahoo(
+            ("c", sym, exp), lambda: _chain(sym, exp), ttl_c, cost=1,
+            ok=lambda v: len(v[0]) + len(v[1]) > 0, what="an empty option chain")
+    try:
+        rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
+    except Exception:
+        rate = RATE_FALLBACK
+    return dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"], src=src,
+                rate=rate, fetched=min(tq, tc), tc=tc, cached=min(tq, tc) < t0, note=n1 or n2)
+
+
 def fetch(sym, exp=None, keep_exp=False, force=False):
-    """User-triggered fetch (callbacks only). keep_exp: use exp even for a new ticker.
-    Reuses anything fetched in the last 12 h unless force."""
+    """User-triggered fetch (callbacks only). keep_exp: use exp even for a new ticker."""
     ss = st.session_state
     sym = str(sym or "").upper().strip().lstrip("$")
     if not SYM_RE.match(sym):
         ss.err = "Enter a valid ticker."
         return
-    ttl, t0 = (0 if force else TTL_FETCH), time.time()
     try:
-        q, tq, n1 = yahoo(("q", sym), lambda: _quote(sym), ttl, cost=2,
-                          ok=lambda v: bool(v["exps"]) and bool(v["price"]), what="no options list or price")
-        exps = live_exps(q["exps"])
-        if not exps:
-            raise LookupError("no upcoming expirations.")
         D = ss.get("data")
         same = D is not None and D["sym"] == sym
-        if not ((same or keep_exp) and exp in exps):
-            exp = default_exp(exps, ss.f_mindte)
-        if q.get("chains"):  # Cboe: every expiry came with the quote
-            (calls, puts), uspot, src, tc, n2 = q["chains"][exp], None, "Cboe", tq, None
-        else:
-            (calls, puts, uspot, src), tc, n2 = yahoo(
-                ("c", sym, exp), lambda: _chain(sym, exp), ttl, cost=1,
-                ok=lambda v: len(v[0]) + len(v[1]) > 0, what="an empty option chain")
-        try:
-            rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
-        except Exception:
-            rate = RATE_FALLBACK
-        ss.data = dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"], src=src,
-                       rate=rate, fetched=min(tq, tc), tc=tc, cached=min(tq, tc) < t0, note=n1 or n2)
-        ss.err, ss.f_sym, ss.f_exp = None, sym, exp
+        ss.data = load_data(sym, exp if (same or keep_exp) else None, force, ss.f_mindte)
+        ss.err, ss.f_sym, ss.f_exp = None, sym, ss.data["exp"]
         if not same:
             ss.focus = None
         st.query_params["t"] = sym
@@ -413,8 +450,9 @@ def parity_fwd(calls, puts, S0, T, r, n=6):
     return F if 0.5 < F / S0 < 2 else None
 
 
-def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0):
-    """fee: $ per contract, charged on open and on close."""
+def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv20=None):
+    """fee: $ per contract, charged on open and on close. budget: $ for whole-contract return on budget.
+    onb: Sell Ann on the budget (True) or per contract (False)."""
     df = df.copy()
     f = fee / 100                                          # fee per share
     bid, ask, last, mid, _ = quotes(df)
@@ -454,7 +492,36 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0):
     b = bid.to_numpy(float) - f
     cap = S0 if call else K
     with np.errstate(all="ignore"):
-        df["sell"] = (b - intr) / cap / T
+        df["sell_ct"] = (b - intr) / cap / T                # per contract
+    # On budget: n = budget // (100 × capital) whole contracts;
+    # (n × (100 × bid − fee) − n × 100 × intrinsic) ÷ budget ÷ T  — idle cash earns 0
+    unit = 100 * cap
+    n = np.floor(budget / unit) if budget else np.zeros(len(df))
+    df["nct"], df["unit"] = n, unit
+    df["idle"] = budget - n * unit if budget else np.nan
+    df["sellb"] = np.where(n > 0, df["sell_ct"] * n * unit / (budget or 1), np.nan)
+    df["sell"] = df["sellb"] if onb else df["sell_ct"]
+    # --- how expensive / seller gauges ---
+    with np.errstate(all="ignore"):
+        fair = bs_price(S0, K, T, r, q, hv, call) if hv else np.full(len(K), np.nan)  # BSM price at 1y HV
+        df["fairhv"] = fair
+        df["fair"] = np.where(fair >= 0.01, df["p"] / fair, np.nan)                 # premium ÷ HV-fair value
+        df["sigotm"] = sg * np.log(K / S0) / sq            # std devs out of the money (IV-based)
+        pK = above(K)                                      # P(S_T > K), risk-neutral
+        df["pw"] = 1 - pK if call else pK                  # P(expires worthless)
+        nd1, d2 = norm.pdf(d1), d1 - sq
+        th = -S0 * np.exp(-q * T) * nd1 * sig / (2 * np.sqrt(T))
+        th = (th - r * K * np.exp(-r * T) * norm.cdf(d2) + q * S0 * np.exp(-q * T) * norm.cdf(d1) if call else
+              th + r * K * np.exp(-r * T) * norm.cdf(-d2) - q * S0 * np.exp(-q * T) * norm.cdf(-d1))
+        df["theta"] = th / 365                             # $/share per calendar day
+        df["thp"] = df["theta"] / df["p"]                  # as % of premium
+        df["hv20"] = hv20
+        df["ivhv20"] = df["iv"] / hv20 if hv20 else np.nan
+        sv = sm.dropna().sort_index()
+        atm = float(np.interp(F, sv.index.to_numpy(float), sv.to_numpy(float))) if len(sv) else np.nan
+        df["skew"] = df["iv"] / atm                        # this strike's IV ÷ ATM IV
+        df["emove"] = S0 * atm * np.sqrt(T)                # ±1σ expected move to expiry ($)
+        df["emovep"] = atm * np.sqrt(T)
     df["absdelta"], df["abslam"] = df["delta"].abs(), df["lam"].abs()
     df["ivhv"] = df["iv"] / hv if hv else np.nan
     df["spread"] = (ask - bid) / mid
@@ -468,6 +535,32 @@ def keys(rows, sym, exp, call):
     k = pd.Series([f"{sym}|{exp}|{'C' if call else 'P'}|{x:.10g}" for x in rows["strike"]], index=rows.index)
     dup = k.duplicated(keep=False)
     return k.where(~dup, k + "|" + rows["contractSymbol"].astype(str))
+
+
+def analyze(D, call, basis, fee, budget, onb):
+    """Enriched calls or puts for a loaded chain (same math everywhere). Returns rows, T, parity fwd, carry q."""
+    q, S0, r = D["q"], D["spot"], D["rate"]
+    T = years_to(D["exp"], quote_time(D.get("tc", D["fetched"])))  # from when quotes were taken
+    # European index options (and VIX, priced off futures): take the forward from put-call parity
+    Fp = parity_fwd(D["calls"], D["puts"], S0, T, r) if D["sym"].lstrip("^") in INDEX else None
+    qe = r - math.log(Fp / S0) / T if Fp else q["q"]
+    sm = smile(D["calls"], D["puts"], S0, T, r, qe)
+    rows = enrich(D["calls"] if call else D["puts"], sm, S0, q["hv"], call, basis, T, r, qe, fee, budget, onb,
+                  q.get("hv20"))
+    rows["key"] = keys(rows, D["sym"], D["exp"], call)
+    return rows, T, Fp, qe
+
+
+SAVE_COLS = ["p", "to2", "t2", "tobe", "be", "sell", "bid", "ask", "prbe", "iv", "ivhv", "delta", "ann2", "z2", "hv",
+             "mny", "lam", "volume", "openInterest", "sell_ct", "sigotm", "pw", "fair", "fairhv", "theta", "thp",
+             "hv20", "ivhv20", "skew", "spread", "emove", "emovep"]
+
+
+def contract_item(r_, D, call, basis, fee):
+    """The record stored for a saved contract (numbers as of now)."""
+    return {"k": r_.key, "sym": D["sym"], "exp": D["exp"], "type": "C" if call else "P", "K": nn(r_.strike),
+            "basis": basis, "spot": nn(D["spot"]), "fee": fee, "at": int(time.time()),
+            **{c: nn(getattr(r_, c)) for c in SAVE_COLS}}
 
 
 # ---------- formatting ----------
@@ -494,33 +587,102 @@ def nn(x, nd=4):
     return None if x is None or pd.isna(x) else round(float(x), nd)
 
 
-def tiles(d, hl):
-    """3x3 grid: row 1 = 2X metrics, row 2 = B/E, sell yield, IV/HV, row 3 = lambda, moneyness, vol/OI.
-    Missing keys (old saves) show —."""
-    g = lambda k: d.get(k)
+from html import escape as hesc
+
+# hover explanations (tile id -> text); compare-table labels map onto the same ids
+TIPS = {
+    "2x": "Move the stock needs by expiry for the option to be worth 2x what you paid, after fees. @ = stock price needed.",
+    "ann": "Move to 2X as a log return, annualized like volatility (divided by the square root of years) so different expiries compare. Lower = easier.",
+    "z": "Move to 2X measured in the stock's 1-year volatility (sigma). Lower = more reachable.",
+    "be": "Move the stock needs by expiry to break even, after fees. @ = break-even price.",
+    "sell": "Annualized return from selling at the bid if the stock is unchanged at expiry, after the fee and any intrinsic value given back. On budget: whole contracts your budget covers, idle cash earns nothing.",
+    "iv": "Implied volatility / 1-year historical volatility. Above 1 = priced for bigger swings than the stock has shown.",
+    "lam": "Leverage: % change in the option for a 1% move in the stock (delta x spot / price).",
+    "mny": "% out of the money (calls: strike above the stock; puts: below). Negative = in the money.",
+    "vo": "Today's volume / open interest. Higher = more liquid; V/OI = today's activity vs open positions.",
+    "sig": "Standard deviations between the stock and the strike, using this strike's IV and the time left. Higher = safer for a seller.",
+    "pw": "Market-implied (risk-neutral) chance the option expires out of the money, i.e. worthless.",
+    "fair": "Price / Black-Scholes value at the stock's 1-year historical volatility. Above 1 = rich (good to sell), below 1 = cheap (good to buy). fair = that value.",
+    "th": "Daily time decay as % of the price (Black-Scholes theta / 365). Negative = value lost per day, which a seller earns.",
+    "iv20": "Implied volatility / volatility of the last 20 trading days. More relevant for short-dated options.",
+    "skew": "This strike's IV / at-the-money IV. Above 1 = this strike is priced richer than at-the-money ones.",
+    "prbe": "Market-implied chance the stock finishes past the break-even at expiry.",
+    "spread": "(ask - bid) / mid. Lower = cheaper to get in and out.",
+    "emove": "Plus/minus one standard-deviation move by expiry implied by at-the-money IV (spot x IV x square root of years).",
+    "dte": "Days to expiry.",
+    "prem": "Price the numbers were calculated from (the saved price basis).",
+    "ask": "Ask: what you pay to buy.", "bid": "Bid: what you receive when selling.",
+    "nct": "Whole contracts the budget can secure (100 x strike each).",
+    "idle": "Budget left unused after selling the most whole contracts. Red = most wasted.",
+    "net": "Total collected: contracts x (100 x bid - fee).",
+    "onb": "Annualized return on the whole budget (whole contracts, fees, idle cash earns nothing).",
+    "spot": "Stock price when saved or last updated.",
+}
+CMP_TIP = {"DTE": "dte", "Premium": "prem", "Ask": "ask", "Bid": "bid", "% to 2X": "2x", "2X Ann": "ann",
+           "2X / HV": "z", "% to B/E": "be", "P(B/E)": "prbe", "Sell Ann": "sell", "IV / HV": "iv",
+           "vs HV fair": "fair", "IV / HV20": "iv20", "Skew": "skew", "σ OTM": "sig", "P(worthless)": "pw",
+           "Theta/day": "th", "Spread": "spread", "Lambda Λ": "lam", "Moneyness": "mny", "Vol / OI": "vo",
+           "Contracts": "nct", "Idle cash": "idle", "Net premium": "net", "Spot at save": "spot"}
+tip = lambda k: f' title="{hesc(TIPS.get(k, ""), quote=True)}"' if k in TIPS else ""
+
+
+# tile pages (3x3 each): buy side vs sell side (price basis Bid)
+PAGES = {"buy": (["2x", "ann", "z", "be", "sell", "iv", "lam", "mny", "vo"],
+                 ["sig", "pw", "fair", "th", "iv20", "skew", "prbe", "spread", "emove"]),
+         "sell": (["sig", "pw", "fair", "be", "sell", "iv", "th", "mny", "vo"],
+                  ["2x", "ann", "z", "lam", "iv20", "skew", "prbe", "spread", "emove"])}
+
+
+def tiles(d, hl, side="buy"):
+    """Two swipeable 3x3 pages in the space of one (next page peeks at the right edge).
+    The page holding the ranked value comes first. Missing keys (old saves) show —."""
+    g = d.get
     ok = lambda x: x is not None and not pd.isna(x)
-    t = lambda i, lbl, v, s: (f'<div class="tl{" hl" if hl == i else ""}"><small>{lbl}</small>'
-                              f'<b>{v}</b><small>{s}</small></div>')
-    m, lam, v, oi = g("mny"), g("lam"), g("volume"), g("openInterest")
-    mtag = "—" if not ok(m) else "ATM" if abs(m) <= 0.01 else "ITM" if m < 0 else "OTM"
-    voi = f"V/OI {v / oi:.2f}" if ok(v) and ok(oi) and oi > 0 else "V/OI —"
-    return ('<div class="tg">'
-            + t("2x", "% TO 2X", fp(g("to2")), "@ " + fm(g("t2")))
-            + t("ann", "2X ANN", fp(g("ann2")), "÷√T, log")
-            + t("z", "2X / HV", f"{g('z2'):.2f}σ" if ok(g("z2")) else "—", "HV " + fp(g("hv"), False))
-            + t("be", "% TO B/E", fp(g("tobe")), "@ " + fm(g("be")))
-            + t("sell", "SELL ANN", fp(g("sell"), False), "bid " + fm(g("bid")))
-            + t("iv", "IV / HV", f"{g('ivhv'):.2f}x" if ok(g("ivhv")) else "—",
-                f"IV {g('iv') * 100:.1f}%" if ok(g("iv")) else "IV —")
-            + t("lam", "LAMBDA Λ", f"{lam:.1f}x" if ok(lam) else "—",
-                f"Δ {g('delta'):.2f}" if ok(g("delta")) else "Δ —")
-            + t("mny", "MONEYNESS", fp(m), mtag)
-            + t("vo", "VOL / OI", f"{fn(v)}/{fn(oi)}", voi)
-            + '</div>')
+    fx = lambda v, suf, nd=2: f"{v:.{nd}f}{suf}" if ok(v) else "—"
+    p1 = lambda v: f"{v * 100:.1f}%" if ok(v) else "—"
+    m, v, oi, th = g("mny"), g("volume"), g("openInterest"), g("theta")
+    T_ = {  # id: (label, value, sub)
+        "2x": ("% TO 2X", fp(g("to2")), "@ " + fm(g("t2"))),
+        "ann": ("2X ANN", fp(g("ann2")), "÷√T, log"),
+        "z": ("2X / HV", fx(g("z2"), "σ"), "HV " + fp(g("hv"), False)),
+        "be": ("% TO B/E", fp(g("tobe")), "@ " + fm(g("be"))),
+        "sell": ("SELL ANN", fp(g("sell"), False), g("sell_tag") or "bid " + fm(g("bid"))),
+        "iv": ("IV / HV", fx(g("ivhv"), "x"), "IV " + p1(g("iv"))),
+        "lam": ("LAMBDA Λ", fx(g("lam"), "x", 1), "Δ " + fx(g("delta"), "")),
+        "mny": ("MONEYNESS", fp(m), "—" if not ok(m) else "ATM" if abs(m) <= 0.01 else "ITM" if m < 0 else "OTM"),
+        "vo": ("VOL / OI", f"{fn(v)}/{fn(oi)}", f"V/OI {v / oi:.2f}" if ok(v) and ok(oi) and oi > 0 else "V/OI —"),
+        "sig": ("σ OTM", fx(g("sigotm"), "σ", 1), "std devs"),
+        "pw": ("P(WORTHLESS)", fp(g("pw"), False), "at expiry"),
+        "fair": ("VS HV FAIR", fx(g("fair"), "x"), "fair " + fm(g("fairhv"))),
+        "th": ("THETA/DAY", fp(g("thp")), (("−" if th < 0 else "+") + f"${abs(th):.2f}/d") if ok(th) else "—"),
+        "iv20": ("IV / HV20", fx(g("ivhv20"), "x"), "HV20 " + fp(g("hv20"), False)),
+        "skew": ("SKEW", fx(g("skew"), "x"), "IV ÷ ATM IV"),
+        "prbe": ("P(B/E)", fp(g("prbe"), False), "risk-neutral"),
+        "spread": ("SPREAD", p1(g("spread")), "bid-ask"),
+        "emove": ("EXP MOVE", "±" + fm(g("emove")), "±" + p1(g("emovep"))),
+    }
+    t = lambda i: (f'<div class="tl{" hl" if hl == i else ""}"{tip(i)}><small>{T_[i][0]}</small>'
+                   f'<b>{T_[i][1]}</b><small>{T_[i][2]}</small></div>')
+    pages = PAGES.get(side, PAGES["buy"])
+    if hl in pages[1]:
+        pages = pages[::-1]
+    return '<div class="tp">' + "".join('<div class="tg">' + "".join(t(i) for i in pg) + "</div>" for pg in pages) + "</div>"
 
 
-def compare_html(a, b):
-    """Two saved contracts side by side; the better value per row (by the app's ranking direction) in green."""
+def sell_view(x, budget, onb):
+    """A saved contract's Sell Ann: per contract, or on the given budget (whole contracts, idle cash earns 0)."""
+    pc = x.get("sell_ct", x.get("sell"))  # old saves stored the per-contract figure as 'sell'
+    if not onb or pc is None or pd.isna(pc):
+        return pc
+    cap = 100 * (x.get("K") if x["type"] == "P" else x.get("spot") or 0)
+    n = int(budget // cap) if budget and cap > 0 else 0
+    return pc * n * cap / budget if n else None
+
+
+def compare_html(xs, budget=None, onb=True, budget_rows=False):
+    """Saved contracts side by side (2+ columns, scrolls sideways past 3); best value per row (by the app's
+    ranking direction) in green. budget ($, all puts): whole contracts, idle cash (most idle in red), fees,
+    return on the full budget."""
     ok = lambda x: x is not None and not pd.isna(x)
     g = lambda k: lambda x: x.get(k)
     need = lambda k: lambda x: None if not ok(x.get(k)) else (1 if x["type"] == "C" else -1) * x[k]
@@ -529,53 +691,137 @@ def compare_html(a, b):
     pc = lambda v: f"{v * 100:.1f}%" if ok(v) else "—"  # 1 decimal so close values don't look tied
     tag = lambda m: "—" if not ok(m) else "ATM" if abs(m) <= 0.01 else "ITM" if m < 0 else "OTM"
     days = lambda x: "expired" if dte(x["exp"]) < 0 else f"{dte(x['exp'])}d"
+    ask = lambda x: x.get("ask") if "ask" in x else (x.get("p") if x.get("basis") == "Ask" else None)  # old saves
     rows = [  # label, value compared, cell html, better: -1 lower, +1 higher, 0 no winner
         ("DTE", lambda x: dte(x["exp"]), lambda x: days(x) + sub(f"{date.fromisoformat(x['exp']):%b %d '%y}"), 0),
         ("Premium", g("p"), lambda x: fm(x.get("p")) + sub(x.get("basis", "").lower()), 0),
+        ("Ask", ask, lambda x: fm(ask(x)), 0),
+        ("Bid", g("bid"), lambda x: fm(x.get("bid")), 0),
         ("% to 2X", need("to2"), lambda x: fp(x.get("to2")) + sub("@ " + fm(x.get("t2"))), -1),
         ("2X Ann", g("ann2"), lambda x: fp(x.get("ann2")), -1),
         ("2X / HV", g("z2"), lambda x: fx(x.get("z2"), "σ"), -1),
         ("% to B/E", need("tobe"), lambda x: fp(x.get("tobe")) + sub("@ " + fm(x.get("be"))), -1),
         ("P(B/E)", g("prbe"), lambda x: pc(x.get("prbe")), 1),
-        ("Sell Ann", g("sell"), lambda x: pc(x.get("sell")) + sub("bid " + fm(x.get("bid"))), 1),
+        ("Sell Ann", lambda x: sell_view(x, budget, onb), lambda x: pc(sell_view(x, budget, onb)) + sub(
+            f"on ${budget:,.0f}" if onb and budget else "per contract"), 1),
         ("IV / HV", g("ivhv"), lambda x: fx(x.get("ivhv"), "x") + sub("IV " + pc(x.get("iv"))), -1),
+        ("vs HV fair", g("fair"), lambda x: fx(x.get("fair"), "x") + sub("fair " + fm(x.get("fairhv"))), -1),
+        ("IV / HV20", g("ivhv20"), lambda x: fx(x.get("ivhv20"), "x") + sub("HV20 " + fp(x.get("hv20"), False)), -1),
+        ("Skew", g("skew"), lambda x: fx(x.get("skew"), "x"), 0),
+        ("σ OTM", g("sigotm"), lambda x: fx(x.get("sigotm"), "σ", 1), 0),
+        ("P(worthless)", g("pw"), lambda x: pc(x.get("pw")), 0),
+        ("Theta/day", g("thp"), lambda x: pc(x.get("thp")), 1),
+        ("Spread", g("spread"), lambda x: pc(x.get("spread")), -1),
         ("Lambda Λ", lambda x: abs(x["lam"]) if ok(x.get("lam")) else None,
          lambda x: fx(x.get("lam"), "x", 1) + sub("Δ " + fx(x.get("delta"), "")), 1),
         ("Moneyness", g("mny"), lambda x: fp(x.get("mny")) + sub(tag(x.get("mny"))), 0),
         ("Vol / OI", g("openInterest"), lambda x: f'{fn(x.get("volume"))}/{fn(x.get("openInterest"))}', 1),
         ("Spot at save", g("spot"), lambda x: fm(x.get("spot")) + sub(f"{datetime.fromtimestamp(x['at'], user_tz()):%b %d}"), 0),
     ]
-    if a["type"] == b["type"] == "P":  # two puts: seller view only; richer IV/HV is better for the seller
+    if all(x["type"] == "P" for x in xs):  # puts: seller view only; richer IV/HV is better for the seller
         by = {r[0]: r for r in rows}
-        rows = [by["DTE"], by["Sell Ann"], by["Moneyness"], by["IV / HV"][:3] + (1,), by["Vol / OI"]]
+        rows = [by["DTE"], by["Bid"], by["Sell Ann"]]
+        if budget and budget_rows:  # whole contracts: n = budget // (100 K); fee is per contract
+            n = lambda x: int(budget // (100 * x["K"])) if ok(x.get("K")) and x["K"] > 0 else 0
+            used = lambda x: n(x) * 100 * x["K"]
+            fee = lambda x: n(x) * (x.get("fee") or 0)
+            net = lambda x: n(x) * 100 * x["bid"] - fee(x) if ok(x.get("bid")) and n(x) else None
+            rows += [
+                ("Contracts", n, lambda x: f"{n(x)}" + sub(f"× ${100 * x['K']:,.0f}") if n(x)
+                 else "0" + sub(f"needs ${100 * x['K']:,.0f}"), 0),
+                ("Idle cash", lambda x: budget - used(x), lambda x: f"${budget - used(x):,.0f}" + sub(
+                    f"{(budget - used(x)) / budget:.0%}"), "red_high"),
+                ("Net premium", net, lambda x: fm(net(x)) + sub(f"fees {fm(fee(x))}"), 0),
+            ]
+            if not onb:  # Sell Ann above is per contract: add the budget view too
+                rows += [(f"On ${budget:,.0f}", lambda x: sell_view(x, budget, True),
+                          lambda x: pc(sell_view(x, budget, True)) + sub("ann. on budget"), 1)]
+        seller = lambda l, d: by[l][:3] + (d,)  # direction as a seller sees it
+        rows += [by["Moneyness"], seller("IV / HV", 1), seller("vs HV fair", 1), seller("IV / HV20", 1),
+                 seller("Skew", 1), seller("σ OTM", 1), seller("P(worthless)", 1), seller("Theta/day", -1),
+                 by["Spread"], by["Vol / OI"]]
 
-    def head(x):
-        C, d = x["type"] == "C", dte(x["exp"])
-        when = f"{date.fromisoformat(x['exp']):%b %d '%y} · " + ("expired" if d < 0 else f"{d}d")
-        return (f'<th>{x["sym"]} {fm(x["K"])} <span class="{"c" if C else "p"}">{"C" if C else "P"}</span>'
-                f'{sub(when)}</th>')
+    def head(x):  # date and days left are in the DTE row
+        C = x["type"] == "C"
+        return f'<th>{x["sym"]} {fm(x["K"])} <span class="{"c" if C else "p"}">{"C" if C else "P"}</span></th>'
 
-    out = f'<table class="cmp"><tr><th></th>{head(a)}{head(b)}</tr>'
+    out = (f'<div class="cmpw"><table class="cmp" style="min-width:{84 + 88 * len(xs)}px">'
+           f'<tr><th></th>{"".join(head(x) for x in xs)}</tr>')
     for lbl, val, cell, better in rows:
-        va, vb = safe(lambda: val(a)), safe(lambda: val(b))
-        win = None
-        if better and ok(va) and ok(vb) and va != vb:
-            win = "a" if (va < vb) == (better < 0) else "b"
-        out += (f'<tr><td>{lbl}</td><td class="{"w" if win == "a" else ""}">{cell(a)}</td>'
-                f'<td class="{"w" if win == "b" else ""}">{cell(b)}</td></tr>')
-    return out + "</table>"
+        vs = [safe(lambda: val(x)) for x in xs]
+        good = [v for v in vs if ok(v)]
+        cls = [""] * len(xs)
+        if better and len(good) > 1 and len(set(good)) > 1:  # mark only when values differ
+            if better == "red_high":                          # worst (highest) in red
+                cls = ["l" if ok(v) and v == max(good) else "" for v in vs]
+            else:                                             # best in green
+                t = max(good) if better > 0 else min(good)
+                cls = ["w" if ok(v) and v == t else "" for v in vs]
+        tt = tip(CMP_TIP.get(lbl, "onb" if lbl.startswith("On ") else ""))
+        out += (f'<tr{tt}><td>{lbl}</td>' + "".join(f'<td class="{c}">{cell(x)}</td>' for c, x in zip(cls, xs))
+                + "</tr>")
+    return out + "</table></div>"
 
 
 def toggle_cmp(k):
-    """Add/remove a saved contract from the 2-slot comparison (adding a third drops the oldest)."""
+    """Add/remove a saved contract from the comparison (up to CMP_MAX; adding more drops the oldest)."""
     ss = st.session_state
     cur = list(ss.get("w_cmp", []))
     if k in cur:
         cur.remove(k)
     else:
-        cur = (cur + [k])[-2:]
-        st.toast("Comparing 2 · see top of Saved" if len(cur) == 2 else "Pick one more to compare")
+        cur = (cur + [k])[-CMP_MAX:]
+        st.toast(f"Comparing {len(cur)} · see top of Saved" if len(cur) > 1 else "Pick one more to compare")
     ss.w_cmp = cur
+
+
+def run_update(keys_):
+    """Force-fetch each ticker (quote once per ticker, chain per expiry), then recompute its saved contracts
+    with the current fee and each contract's own price basis. Returns (updated, skipped notes)."""
+    ss = st.session_state
+    groups = {}
+    for x in ss.saved:
+        if x["k"] in keys_:
+            groups.setdefault((x["sym"], x["exp"]), []).append(x)
+    bar = st.progress(0.0, text="Updating saved contracts…")
+    done, skipped, fresh = 0, [], set()
+    for i, ((sym, exp), items) in enumerate(groups.items()):
+        bar.progress(i / len(groups), text=f"Updating {sym} {exp} ({i + 1}/{len(groups)})…")
+        if dte(exp) < 0:
+            skipped.append(f"{sym} {exp}: expired")
+            continue
+        try:
+            D = load_data(sym, exp, force=sym not in fresh, force_chain=True)  # live prices
+            fresh.add(sym)
+        except Busy as e:  # rate-limited: stop instead of hammering Yahoo
+            skipped.append(f"{sym} and later: {e}")
+            break
+        except Exception as e:
+            skipped.append(f"{sym} {exp}: {e}")
+            continue
+        if D["exp"] != exp:
+            skipped.append(f"{sym} {exp}: no longer listed")
+            continue
+        if D.get("note"):  # Yahoo refused the refresh and cached data was used
+            skipped.append(f"{sym} {exp}: {D['note']}")
+        cur = ss.get("data")
+        if cur and cur["sym"] == sym and cur["exp"] == exp:
+            ss.data = D  # Screener shows this ticker: refresh it too
+        enriched = {}
+        for x in items:
+            call, b = x["type"] == "C", x.get("basis", "Ask")
+            if (call, b) not in enriched:
+                enriched[call, b] = analyze(D, call, b, ss.w_fee, ss.budget, ss.w_onb)[0]
+            rows = enriched[call, b]
+            m = rows[rows["key"] == x["k"]]
+            if m.empty:
+                skipped.append(f"{sym} {x['K']:g}{x['type']}: not in the chain")
+                continue
+            j = next(j for j, y in enumerate(ss.saved) if y["k"] == x["k"])
+            ss.saved[j] = contract_item(next(m.itertuples()), D, call, b, ss.w_fee)
+            done += 1
+    bar.progress(1.0, text="Done")
+    return done, skipped
 
 
 def html(s):
@@ -598,7 +844,8 @@ def storage_sync():
                               want_output=False, key="ls_set")
 
 
-def toggle_save(item):
+def save_contract(item):
+    """Save a contract, or refresh the stored numbers if it's already saved (keeps its place in the list)."""
     ss = st.session_state
     if not ss.get("saved_loaded"):
         st.toast("Saved list still loading, try again")
@@ -608,8 +855,14 @@ def toggle_save(item):
         ss.saved.append(item)
         st.toast("Saved")
     else:
-        ss.saved.pop(i)
-        st.toast("Removed")
+        ss.saved[i] = item
+        st.toast("Saved numbers updated")
+
+
+def remove_saved(k):
+    ss = st.session_state
+    ss.saved = [x for x in ss.saved if x["k"] != k]
+    st.toast("Removed")
 
 
 def open_saved(s):
@@ -625,8 +878,75 @@ def open_saved(s):
     st.toast("Loaded in Screener tab")
 
 
+def mode_matches(name):
+    """True while the current settings still equal the mode's preset."""
+    ss, m = st.session_state, MODES[name]
+    if (ss.get("w_type"), ss.get("w_basis"), ss.get("w_mny"), ss.get("f_mindte"), ss.get("w_rank")) != \
+            (m["type"], m["basis"], m["mny"], m["mindte"], m["rank"]):
+        return False
+    if ss.get(f"w_ord_{m['rank']}") != m["order"] or list(ss.get("w_fsel") or []) != list(m["flt"]):
+        return False
+    return all(ss.get(f"flt_lo_{RANK[l][0]}") == lo and ss.get(f"flt_hi_{RANK[l][0]}") == hi
+               for l, (lo, hi) in m["flt"].items())
+
+
+def apply_mode():
+    """Load the selected mode's preset into the widgets; reload at its default expiry if a ticker is shown."""
+    ss = st.session_state
+    if ss.w_mode not in MODES:  # Custom: keep current settings
+        return
+    m = MODES[ss.w_mode]
+    ss.w_type, ss.w_basis, ss.w_mny, ss.f_mindte, ss.w_rank = m["type"], m["basis"], m["mny"], m["mindte"], m["rank"]
+    ss[f"w_ord_{m['rank']}"] = m["order"]
+    ss.w_fsel = list(m["flt"])
+    for lbl, (lo, hi) in m["flt"].items():
+        c = RANK[lbl][0]
+        ss[f"flt_lo_{c}"], ss[f"flt_hi_{c}"] = lo, hi
+    D = ss.get("data")
+    if D and live_exps(D["q"]["exps"]):  # 12 h cache applies
+        fetch(D["sym"], default_exp(live_exps(D["q"]["exps"]), m["mindte"]))
+
+
+def sync_budget(src):
+    """Budget is editable in Settings and in the Saved comparison; keep both in step."""
+    ss = st.session_state
+    ss.budget = ss[src]
+    ss.w_budget_s = ss.w_budget_c = ss.budget
+
+
+def clear_all_cache():
+    """Drop the app's 12 h data cache and Yahoo-options skip, and yfinance's saved Yahoo login (memory + disk).
+    Shared by everyone using this server. Keeps the request-rate log so limits still hold."""
+    s = _yahoo_state()
+    with s["lock"]:
+        s["cache"].clear()
+        s["yopt_off"] = 0
+    st.cache_data.clear()
+
+    def reset_yf_login():
+        from yfinance.data import YfData
+        yf.cache.get_cookie_cache().store("curlCffi", None)   # saved cookie on disk
+        y = YfData()
+        y._crumb = y._cookie = None                             # in-memory login
+        safe(lambda: y._session.cookies.clear())
+        return True
+    ok = safe(reset_yf_login, False)
+    st.toast("Cache cleared" + ("" if ok else " (yfinance login not reset)"))
+
+
 # ---------- UI ----------
 ss = st.session_state
+if "w_mode" not in ss:  # first visit: Sell puts preset
+    ss.w_mode = next(iter(MODES))
+    apply_mode()
+ss.setdefault("budget", BUDGET0)
+ss.setdefault("w_onb", True)
+if ss.get("w_rank") not in RANK:  # a ranking option removed in an update
+    ss.w_rank = next(iter(RANK))
+if "w_fsel" in ss:
+    ss.w_fsel = [l for l in ss.w_fsel if l in RANK]
+ss.setdefault("w_budget_s", ss.budget)
+ss.setdefault("w_budget_c", ss.budget)
 ss.setdefault("f_sym", st.query_params.get("t", "NVDA"))
 ss.setdefault("f_mindte", 180)
 ss.setdefault("saved", [])
@@ -644,16 +964,29 @@ with tab_scr:
                                   on_click=lambda: fetch(ss.f_sym, ss.get("f_exp")))
             st.form_submit_button("Force fetch", width="stretch", help="Skip the 12 h cache and reload from Yahoo",
                                   on_click=lambda: fetch(ss.f_sym, ss.get("f_exp"), force=True))
+    if ss.w_mode in MODES and not mode_matches(ss.w_mode):
+        ss.w_mode = "Custom"  # a preset setting was changed by hand
+    st.selectbox("Mode", list(MODES) + ["Custom"], key="w_mode", on_change=apply_mode,
+                 help="Loads a preset (type, price, moneyness, min DTE, ranking, filters). Changing any of those "
+                      "switches to Custom; pick the mode again to restore it.")
     # view inputs live here (outside the form so changes apply instantly); Rank by + Order sit above the expiry picker
     with st.expander("Settings"):
         typ = st.radio("Option type", ["Calls", "Puts"], horizontal=True, key="w_type")
         basis = st.radio("Price basis", ["Ask", "Mid", "Bid", "Last"], horizontal=True, key="w_basis")
+        side = "sell" if basis == "Bid" else "buy"  # sell side: credit + return on budget on each card
         mny = st.radio("Moneyness", ["All", "OTM", "ITM"], horizontal=True, key="w_mny")
         hide_nq = st.checkbox("Hide contracts with no quote", True, key="w_hide")
         ss.setdefault("w_fee", 2.0)
         fee = st.number_input("Fee per contract ($, each side)", 0.0, 100.0, step=0.5, key="w_fee")
         n = st.select_slider("Show", [20, 50, 100, "All"], value=20, key="w_n")
         st.number_input("Default min days to expiry", 0, 2000, key="f_mindte")
+        budget = st.number_input("Budget ($)", 0, 100_000_000, step=500, key="w_budget_s", on_change=sync_budget,
+                                 args=("w_budget_s",), help="Whole contracts it secures → return on the full budget")
+        onb = st.toggle("Sell Ann on budget", key="w_onb",
+                        help="On: annual return on the whole budget (whole contracts, fees, idle cash). "
+                             "Off: per contract.")
+        st.button("🧹 Clear all cache", on_click=clear_all_cache, width="stretch",
+                  help="Forget all cached Yahoo/Cboe data and Yahoo's saved login, for everyone on this server")
     # filters on any ranked value/ratio: (column, min, max) in raw units
     flt = []
     with st.expander("Filters"):
@@ -677,16 +1010,20 @@ with tab_scr:
         st.info("Enter a ticker and tap **Fetch**. Nothing is downloaded until you do.")
     else:
         q, S0, r = D["q"], D["spot"], D["rate"]
-        T = years_to(D["exp"], quote_time(D.get("tc", D["fetched"])))  # from when quotes were taken
-        # European index options (and VIX, priced off futures): take the forward from put-call parity
-        Fp = parity_fwd(D["calls"], D["puts"], S0, T, r) if D["sym"].lstrip("^") in INDEX else None
-        qe = r - math.log(Fp / S0) / T if Fp else q["q"]
+        call = typ == "Calls"
+        rows, T, Fp, qe = analyze(D, call, basis, fee, budget, onb)
         F = S0 * math.exp((r - qe) * T)
         st.metric(q["name"] or D["sym"], fm(S0), None if q["chg"] is None else f"{q['chg']:+.2f}%")
         qtxt = f"Carry q {qe * 100:.2f}% (put-call parity)" if Fp else \
             f"Div yield {qe * 100:.2f}% (TTM {fm(q['div_ttm'])})"
-        st.caption(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'} · {qtxt} · Rate {r * 100:.2f}% · "
-                   f"Fwd at expiry {fm(F)}")
+        sp = lambda txt, t: f'<span title="{hesc(t, quote=True)}">{txt}</span>'
+        html('<div class="cap">' + " · ".join([
+            sp(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'}", "Historical volatility: annualized swings of daily "
+               "closes over the last year (20 days: " + (fp(q.get("hv20"), False) if q.get("hv20") else "—") + ")"),
+            sp(qtxt, "Carry from put-call parity (indices)" if Fp else "Trailing 12-month dividends / price, used as "
+               "a continuous yield in Black-Scholes"),
+            sp(f"Rate {r * 100:.2f}%", "Risk-free rate: 13-week T-bill yield"),
+            sp(f"Fwd at expiry {fm(F)}", "Forward price at expiry: spot grown at rate minus dividend yield")]) + "</div>")
         age = time.time() - D["fetched"]
         cached = " · reused from cache, tap Force fetch to refresh" if D.get("cached") else ""
         st.caption(f"{D['sym']} {D['exp']} ({dte(D['exp'])} DTE) · quote {q['asof'] or '—'} · "
@@ -696,18 +1033,14 @@ with tab_scr:
         with st.container(horizontal=True, vertical_alignment="bottom"):
             rank = st.selectbox("Rank by", list(RANK), key="w_rank")
             col, asc_default, _ = RANK[rank]
-            order = st.segmented_control("Order", ["Asc", "Desc"], default="Asc" if asc_default else "Desc",
-                                         required=True, key=f"w_ord_{rank}")  # default flips with the ranked value
+            ss.setdefault(f"w_ord_{rank}", "Asc" if asc_default else "Desc")  # default flips with the ranked value
+            order = st.segmented_control("Order", ["Asc", "Desc"], required=True, key=f"w_ord_{rank}")
         # expiry picker above the contracts; changing it loads that chain (12 h cache applies)
         exps = live_exps(q["exps"])
         st.selectbox("Expiration", exps if D["exp"] in exps else [D["exp"]] + exps, key="f_exp",
                      format_func=lambda e: f"{date.fromisoformat(e):%b %d, %Y} · {dte(e)} DTE",
                      on_change=lambda: fetch(ss.data["sym"], ss.f_exp))
 
-        call = typ == "Calls"
-        sm = smile(D["calls"], D["puts"], S0, T, r, qe)
-        rows = enrich(D["calls"] if call else D["puts"], sm, S0, q["hv"], call, basis, T, r, qe, fee)
-        rows["key"] = keys(rows, D["sym"], D["exp"], call)
         focus = rows[rows["key"] == ss.get("focus")]
         if hide_nq:
             rows = rows[rows["p"].notna()]
@@ -726,26 +1059,29 @@ with tab_scr:
                     "(Yahoo often shows 0 bid/ask when closed), or All.")
         saved_keys = {x["k"] for x in ss.saved}
         hl = TILE_OF.get(col)
+        bk = f"${budget / 1000:g}k" if budget >= 1000 else f"${budget:,.0f}"
 
         def show(label, r_, uid):
             d = r_._asdict()
+            d["sell_tag"] = f"on {bk}" if onb else "per contract"
             with st.container(border=True, key=f"cd_{uid}_{r_.key}"):
                 mn = "ATM" if r_.atm else "ITM" if r_.itm else "OTM"
-                cost = f"${r_.p * 100 + fee:,.0f}/ct incl. fee" if not pd.isna(r_.p) else "no quote"
-                html(f'<div class="oh"><span><span class="rk">{label}</span> {fm(r_.strike)} '
-                     f'<span class="{"c" if call else "p"}">{"CALL" if call else "PUT"}</span> <span class="mn">{mn}</span></span>'
-                     f'<span class="cy">{fm(r_.p)} <small style="opacity:.6">{basis.lower()}</small></span></div>'
-                     f'<div class="ct">{cost}</div>{tiles(d, hl)}')
-                item = {"k": r_.key, "sym": D["sym"], "exp": D["exp"], "type": "C" if call else "P",
-                        "K": nn(r_.strike), "basis": basis, "p": nn(r_.p), "spot": nn(S0), "to2": nn(r_.to2),
-                        "t2": nn(r_.t2), "tobe": nn(r_.tobe), "be": nn(r_.be), "sell": nn(r_.sell), "bid": nn(r_.bid),
-                        "prbe": nn(r_.prbe), "iv": nn(r_.iv), "ivhv": nn(r_.ivhv), "delta": nn(r_.delta),
-                        "ann2": nn(r_.ann2), "z2": nn(r_.z2), "hv": nn(r_.hv), "mny": nn(r_.mny),
-                        "lam": nn(r_.lam), "volume": nn(r_.volume), "openInterest": nn(r_.openInterest),
-                        "fee": fee, "at": int(time.time())}
+                ct_tip = ("Credit per contract after the fee · whole contracts your budget covers · cash left idle"
+                          if side == "sell" else "Cost per contract including the opening fee")
+                if side == "sell":  # credit at bid after fee · whole contracts on the budget · idle cash
+                    fit = (f"{r_.nct:.0f}ct · idle ${r_.idle:,.0f}" if r_.nct > 0 else f"needs ${r_.unit:,.0f}")
+                    cost = f"+${r_.bid * 100 - fee:,.0f}/ct · {fit}" if not pd.isna(r_.bid) else "no bid"
+                else:
+                    cost = f"${r_.p * 100 + fee:,.0f}/ct incl. fee" if not pd.isna(r_.p) else "no quote"
+                html(f'<div class="oh"><span><span class="rk" title="Place in the current ranking">{label}</span> {fm(r_.strike)} '
+                     f'<span class="{"c" if call else "p"}">{"CALL" if call else "PUT"}</span> <span class="mn" title="{TIPS["mny"]}">{mn}</span></span>'
+                     f'<span class="cy" title="Option price per share on the {basis.lower()} basis (x 100 per contract)">'
+                     f'{fm(r_.p)} <small style="opacity:.6">{basis.lower()}</small></span></div>'
+                     f'<div class="ct" title="{ct_tip}">{cost}</div>{tiles(d, hl, side)}')
+                item = contract_item(r_, D, call, basis, fee)
                 on = r_.key in saved_keys
-                st.button("★ Saved" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", type="tertiary",
-                          on_click=toggle_save, args=(item,))
+                st.button("★ Update" if on else "☆ Save", key=f"sv_{uid}_{r_.key}", type="tertiary",
+                          on_click=save_contract, args=(item,))  # no help=: its tooltip wrapper collapses the overlay
 
         for r_ in focus.itertuples():
             st.caption("From Saved:")
@@ -764,6 +1100,13 @@ with tab_scr:
                    "trailing dividend yield, or the parity forward for indices (European approx.). "
                    "Sell Ann = return if the stock is unchanged at expiry: (bid − f − intrinsic) ÷ spot for "
                    "calls (covered) or ÷ strike for puts (cash-secured), × 1/T years (≈ 365/DTE, simple). "
+                   "Sell Ann on budget (switch in Settings): n = budget ÷ (100 × strike for puts, 100 × spot for covered "
+                   "calls), rounded down; (n × (100 × bid − fee) − n × 100 × intrinsic) ÷ budget × 1/T; idle cash earns 0. "
+                   "Off = per contract. Card line (bid price): credit/ct · contracts · idle cash. "
+                   "Swipe tiles sideways for a second page. σ OTM = ln(K/S) ÷ (IV√T) toward OTM. "
+                   "P(worthless) = risk-neutral chance it expires OTM. vs HV fair = price ÷ BSM price at 1y HV. "
+                   "IV/HV20 uses the last 20 sessions. Skew = strike IV ÷ ATM IV. Theta/day = BSM theta ÷ 365 as % of "
+                   "price. Exp move = ±spot × ATM IV × √T. "
                    "T is measured from when the quotes were taken. P(B/E) = market-implied "
                    "(risk-neutral) chance of finishing past breakeven at expiry. "
                    "Prices >5% below intrinsic are treated as stale (no quote). Not investment advice.")
@@ -775,18 +1118,36 @@ with tab_sav:
     elif not sv:
         st.info("Nothing saved yet. Tap ☆ Save on any contract.")
     else:
-        # compare two saved contracts side by side
+        if ss.get("upd_req"):  # ↻ Update tapped: refresh now, then redraw
+            ss.upd_note = run_update(ss.pop("upd_req"))
+            st.rerun()
+        if ss.get("upd_note"):
+            n_ok, notes = ss.pop("upd_note")
+            (st.warning if notes else st.success)(f"Updated {n_ok} contract{'s' if n_ok != 1 else ''}"
+                                                   + (". Skipped: " + "; ".join(notes) if notes else "."))
+        # compare saved contracts side by side
         by_k = {s["k"]: s for s in sv}
         lab = lambda k: (f'{by_k[k]["sym"]} {fm(by_k[k]["K"])} {by_k[k]["type"]} · '
                          f"{date.fromisoformat(by_k[k]['exp']):%b %d '%y}")
-        ss.w_cmp = [k for k in ss.get("w_cmp", []) if k in by_k][-2:]  # drop removed contracts
-        pick = st.multiselect("Compare two", list(by_k), format_func=lab, max_selections=2, key="w_cmp",
-                              placeholder="Pick 2 saved contracts…")
-        if len(pick) == 2:
-            html(compare_html(by_k[pick[0]], by_k[pick[1]]))
+        ss.w_cmp = [k for k in ss.get("w_cmp", []) if k in by_k][-CMP_MAX:]  # drop removed contracts
+        pick = st.multiselect(f"Compare (2–{CMP_MAX})", list(by_k), format_func=lab, max_selections=CMP_MAX,
+                              key="w_cmp", placeholder="Pick saved contracts…")
+        targets = pick or list(by_k)
+        st.button(f"↻ Update {'selected' if pick else 'all'} ({len(targets)})", width="stretch",
+                  on_click=lambda t=tuple(targets): ss.__setitem__("upd_req", list(t)),
+                  help="Force-fetches each ticker for live prices (one at a time), then refreshes price, DTE "
+                       "and every number on these cards.")
+        if len(pick) >= 2:
             puts = all(by_k[k]["type"] == "P" for k in pick)
-            st.caption("Values as of when each was saved. Green = better " +
-                       ("for a put seller." if puts else "by the app's ranking direction."))
+            budget = None
+            if puts:
+                budget = st.number_input("Budget to secure puts ($)", 0, 100_000_000, step=500, key="w_budget_c",
+                                         on_change=sync_budget, args=("w_budget_c",),
+                                         help="Same as Settings budget. Whole contracts: count, fees, idle cash")
+            html(compare_html([by_k[k] for k in pick], ss.budget, ss.w_onb, budget_rows=puts))
+            st.caption("Values as of when each was saved (tap ★ Update on a card to refresh). Green = best " +
+                       ("for a put seller, red = most idle cash." if puts else "by the app's ranking direction.") +
+                       (" Swipe the table sideways." if len(pick) > 3 else ""))
         elif pick:
             st.caption("Pick one more, or tap ⇄ Compare on a card.")
         sort = st.selectbox("Sort", ["2X / HV", "2X Ann.", "Recently saved", "% to Double", "Sell Ann.",
@@ -795,7 +1156,7 @@ with tab_sav:
         key = {"2X / HV": lambda x: nz(x.get("z2")), "2X Ann.": lambda x: nz(x.get("ann2")),
                "Recently saved": lambda x: -x["at"],
                "% to Double": lambda x: nz(None if x["to2"] is None else (1 if x["type"] == "C" else -1) * x["to2"]),
-               "Sell Ann.": lambda x: -(x.get("sell") or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
+               "Sell Ann.": lambda x: -(sell_view(x, ss.budget, ss.w_onb) or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
         st.caption(f"{len(sv)} saved · stored in this browser")
         for s in sorted(sv, key=key):
             with st.container(border=True):
@@ -806,14 +1167,16 @@ with tab_sav:
                      f'<span class="cy">{fm(s["p"])} <small style="opacity:.6">{s["basis"].lower()}</small></span></div>'
                      f'<div class="inf">{date.fromisoformat(s["exp"]):%b %d, %Y} ({"expired" if d < 0 else f"{d}d"}) · '
                      f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"], user_tz()):%b %d}</div>'
-                     f'{tiles(s, None)}')
+                     + tiles(dict(s, sell=sell_view(s, ss.budget, ss.w_onb),
+                                  sell_tag=f"on ${ss.budget:,.0f}" if ss.w_onb else "per contract"),
+                             None, "sell" if s.get("basis") == "Bid" else "buy"))
                 with st.container(horizontal=True):
                     st.button("Open", key=f"op_{s['k']}", on_click=open_saved, args=(s,), width="stretch",
                               help="Open in Screener")
                     on = s["k"] in pick
                     st.button("✓ Compare" if on else "⇄ Compare", key=f"cp_{s['k']}", width="stretch",
                               type="primary" if on else "secondary", on_click=toggle_cmp, args=(s["k"],))
-                    st.button("Remove", key=f"rm_{s['k']}", on_click=toggle_save, args=(s,), width="stretch")
+                    st.button("Remove", key=f"rm_{s['k']}", on_click=remove_saved, args=(s["k"],), width="stretch")
         if st.button("Clear all saved"):
             ss.saved = []
             st.rerun()
