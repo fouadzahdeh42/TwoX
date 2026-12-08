@@ -22,6 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
+VERSION = "1.0.1"                     # bump on each change
 NY = ZoneInfo("America/New_York")
 TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
@@ -180,13 +181,14 @@ def default_exp(exps, min_dte):
     return ok[0] if ok else exps[-1]
 
 
+def mkt_ts(x):
+    """Yahoo time (epoch s, or tz-aware Timestamp in yfinance >= 1.x) -> NY Timestamp."""
+    t = pd.Timestamp(x, unit="s") if isinstance(x, (int, float, np.integer, np.floating)) else pd.Timestamp(x)
+    return (t.tz_localize("UTC") if t.tzinfo is None else t).tz_convert(NY)
+
+
 def fmt_mkt_time(ts):
-    try:
-        t = pd.Timestamp(ts, unit="s", tz="UTC") if isinstance(ts, (int, float)) else pd.Timestamp(ts)
-        t = t.tz_localize("UTC") if t.tzinfo is None else t
-        return t.tz_convert(NY).strftime("%b %d %H:%M ET")
-    except Exception:
-        return None
+    return safe(lambda: mkt_ts(ts).strftime("%b %d %H:%M ET"))
 
 
 def local_time(ts):
@@ -288,18 +290,25 @@ def _quote(sym):
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
     price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
-    chains = None
+    chains, cerr = None, None
     if not exps:
-        chains, cp = safe(lambda: _cboe(sym), (None, None))
+        try:
+            chains, cp = _cboe(sym)
+        except Exception as e:  # keep the reason for the error message
+            cerr = f"{type(e).__name__}: {str(e)[:150]}"
         if chains:
             exps = sorted(e for e in chains if e >= today().isoformat())
             price = price or cp
             _yahoo_state()["yopt_off"] = time.time() + YOPT_SKIP  # Yahoo failed but options exist
+    if not exps:
+        raise LookupError(f"no options list (Yahoo: none returned; Cboe: {cerr or 'no chains'}).")
+    if not price:
+        raise LookupError("no price from Yahoo or Cboe.")
     ret = np.log(close / close.shift()).dropna()
     div = h["Dividends"] if "Dividends" in h else pd.Series(dtype=float)
     ttm = float(div[div.index > h.index[-1] - pd.Timedelta(days=365)].sum()) if len(div) else 0.0
     # previous close: the bar before today's, or the last bar if Yahoo hasn't added today's yet
-    mday = safe(lambda: pd.Timestamp(md["regularMarketTime"], unit="s", tz="UTC").tz_convert(NY).date())
+    mday = safe(lambda: mkt_ts(md["regularMarketTime"]).date())
     prev = None
     if len(close) > 1:
         prev = close.iloc[-1] if mday and close.index[-1].date() < mday else close.iloc[-2]
@@ -952,7 +961,7 @@ ss.setdefault("f_mindte", 180)
 ss.setdefault("saved", [])
 html(CSS)
 storage_sync()
-st.markdown("### 📈 2X Option Ranker")
+html(f'### 📈 2X Option Ranker <small style="opacity:.5;font-weight:400">v{VERSION}</small>')
 tab_scr, tab_sav = st.tabs(["Screener", "Saved"])
 
 with tab_scr:
