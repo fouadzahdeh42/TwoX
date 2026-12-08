@@ -22,7 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
-VERSION = "1.0.1"                     # bump on each change
+VERSION = "1.0.2"                     # bump on each change
 NY = ZoneInfo("America/New_York")
 TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
@@ -254,8 +254,10 @@ def _cboe(sym):
     """Cboe public delayed chain, all expiries in 1 request (fallback when Yahoo blocks options).
     Returns ({exp: (calls, puts)}, spot)."""
     s = "_" + sym.lstrip("^") if sym.lstrip("^") in INDEX else sym     # indices: _SPX
-    r = creq.get(CBOE_URL.format(s), impersonate="chrome", timeout=25)
-    r.raise_for_status()
+    r = creq.get(CBOE_URL.format(s), impersonate="chrome", timeout=25,
+                 headers={"Referer": "https://www.cboe.com/", "Origin": "https://www.cboe.com"})  # as cboe.com sends
+    if r.status_code != 200:  # show the start of the body (e.g. Akamai "Access Denied" = IP blocked)
+        raise RuntimeError(f"HTTP {r.status_code} {' '.join(re.sub(r'<[^>]+>', ' ', r.text).split())[:90]}")
     d = r.json()["data"]
     o = pd.DataFrame(d["options"])
     col = lambda *ks: pd.to_numeric(next((o[k] for k in ks if k in o), pd.Series(np.nan, index=o.index)),
