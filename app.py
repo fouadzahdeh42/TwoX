@@ -22,7 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
-VERSION = "1.1.0"                     # bump on each change
+VERSION = "1.2.0"                     # bump on each change
 NY = ZoneInfo("America/New_York")
 TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
@@ -43,6 +43,7 @@ RANK = {
     "2X / HV (σ needed)": ("z2", True, "σ"),
     "% to Double (Expiry)": ("need2", True, "%"),
     "% to Breakeven (Expiry)": ("needbe", True, "%"),
+    "% to Rel. B/E (beat shares)": ("needrbe", True, "%"),
     "Sell Ann. Return (Bid)": ("sell", False, "%"),     # on budget when that switch is on
     "Moneyness (% OTM)": ("mny", False, "%"),          # Desc: most OTM first
     "σ OTM (std devs)": ("sigotm", False, "σ"),
@@ -80,7 +81,7 @@ BUDGET0 = 5000  # default budget ($) for return-on-budget
 CMP_MAX = 6     # most saved contracts compared at once
 TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell", "bid": "sell", "ivhv": "iv",
            "sigotm": "sig", "pw": "pw", "fair": "fair", "ivhv20": "iv20", "skew": "skew", "thp": "th", "prbe": "prbe",
-           "spread": "spread",
+           "spread": "spread", "needrbe": "rbe",
            "iv": "iv", "mny": "mny", "abslam": "lam", "absdelta": "lam", "volume": "vo", "openInterest": "vo",
            "voi": "vo"}
 
@@ -528,6 +529,14 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv
     df["be"], df["t2"] = be, t2
     df["tobe"], df["to2"] = be / S0 - 1, t2 / S0 - 1
     df["needbe"], df["need2"] = sg * df["tobe"], sg * df["to2"]  # move needed in favorable direction
+    # relative B/E: option P&L = same $ in shares (puts: short); c = cost/share, g = dividend growth
+    # sg(S−K) − f − c = sg·(c/S0)(g·S − S0)  →  S = (K + sg(f + c) − c) / (1 − c·g/S0)
+    c, g = p + f, math.exp(q * T)
+    with np.errstate(all="ignore"):
+        rbe = (K + sg * (f + c) - c) / (1 - c * g / S0)
+    rbe = np.where((c * g < S0) & (rbe > 0), rbe, np.nan)  # cost ≥ spot: never beats shares
+    df["rbe"], df["torbe"] = rbe, rbe / S0 - 1
+    df["needrbe"] = sg * df["torbe"]
     with np.errstate(all="ignore"):
         df["ann2"] = sg * np.log(t2 / S0) / np.sqrt(T)     # log move to 2X, annualized like vol (÷√T)
     df["hv"] = hv
@@ -612,7 +621,7 @@ def analyze(D, call, basis, fee, budget, onb):
     return rows, T, Fp, qe
 
 
-SAVE_COLS = ["p", "to2", "t2", "tobe", "be", "sell", "bid", "ask", "prbe", "iv", "ivhv", "delta", "ann2", "z2", "hv",
+SAVE_COLS = ["p", "to2", "t2", "tobe", "be", "torbe", "rbe", "sell", "bid", "ask", "prbe", "iv", "ivhv", "delta", "ann2", "z2", "hv",
              "mny", "lam", "volume", "openInterest", "sell_ct", "sigotm", "pw", "fair", "fairhv", "theta", "thp",
              "hv20", "ivhv20", "skew", "spread", "emove", "emovep"]
 
@@ -656,6 +665,9 @@ TIPS = {
     "ann": "Move to 2X as a log return, annualized like volatility (divided by the square root of years) so different expiries compare. Lower = easier.",
     "z": "Move to 2X measured in the stock's 1-year volatility (sigma). Lower = more reachable.",
     "be": "Move the stock needs by expiry to break even, after fees. @ = break-even price.",
+    "rbe": "Relative breakeven (stock-replacement hurdle): move the stock needs by expiry for the option to "
+           "beat putting the same money in shares (puts: shorting them), after fees and dividends. "
+           "B/E is where profit is $0; this is where the leverage starts to pay. @ = stock price needed.",
     "sell": "Annualized return from selling at the bid if the stock is unchanged at expiry, after the fee and any intrinsic value given back. On budget: whole contracts your budget covers, idle cash earns nothing.",
     "iv": "Implied volatility / 1-year historical volatility. Above 1 = priced for bigger swings than the stock has shown.",
     "lam": "Leverage: % change in the option for a 1% move in the stock (delta x spot / price).",
@@ -680,7 +692,7 @@ TIPS = {
     "spot": "Stock price when saved or last updated.",
 }
 CMP_TIP = {"DTE": "dte", "Premium": "prem", "Ask": "ask", "Bid": "bid", "% to 2X": "2x", "2X Ann": "ann",
-           "2X / HV": "z", "% to B/E": "be", "P(B/E)": "prbe", "Sell Ann": "sell", "IV / HV": "iv",
+           "2X / HV": "z", "% to B/E": "be", "Rel B/E": "rbe", "P(B/E)": "prbe", "Sell Ann": "sell", "IV / HV": "iv",
            "vs HV fair": "fair", "IV / HV20": "iv20", "Skew": "skew", "σ OTM": "sig", "P(worthless)": "pw",
            "Theta/day": "th", "Spread": "spread", "Lambda Λ": "lam", "Moneyness": "mny", "Vol / OI": "vo",
            "Contracts": "nct", "Idle cash": "idle", "Net premium": "net", "Spot at save": "spot"}
@@ -688,7 +700,7 @@ tip = lambda k: f' title="{hesc(TIPS.get(k, ""), quote=True)}"' if k in TIPS els
 
 
 # tile pages (3x3 each): buy side vs sell side (price basis Bid)
-PAGES = {"buy": (["2x", "ann", "z", "be", "sell", "iv", "lam", "mny", "vo"],
+PAGES = {"buy": (["2x", "ann", "z", "be", "rbe", "iv", "lam", "mny", "vo"],
                  ["sig", "pw", "fair", "th", "iv20", "skew", "prbe", "spread", "emove"]),
          "sell": (["sig", "pw", "fair", "be", "sell", "iv", "th", "mny", "vo"],
                   ["2x", "ann", "z", "lam", "iv20", "skew", "prbe", "spread", "emove"])}
@@ -707,6 +719,7 @@ def tiles(d, hl, side="buy"):
         "ann": ("2X ANN", fp(g("ann2")), "÷√T, log"),
         "z": ("2X / HV", fx(g("z2"), "σ"), "HV " + fp(g("hv"), False)),
         "be": ("% TO B/E", fp(g("tobe")), "@ " + fm(g("be"))),
+        "rbe": ("REL B/E", fp(g("torbe")), "@ " + fm(g("rbe"))),
         "sell": ("SELL ANN", fp(g("sell"), False), g("sell_tag") or "bid " + fm(g("bid"))),
         "iv": ("IV / HV", fx(g("ivhv"), "x"), "IV " + p1(g("iv"))),
         "lam": ("LAMBDA Λ", fx(g("lam"), "x", 1), "Δ " + fx(g("delta"), "")),
@@ -762,6 +775,7 @@ def compare_html(xs, budget=None, onb=True, budget_rows=False):
         ("2X Ann", g("ann2"), lambda x: fp(x.get("ann2")), -1),
         ("2X / HV", g("z2"), lambda x: fx(x.get("z2"), "σ"), -1),
         ("% to B/E", need("tobe"), lambda x: fp(x.get("tobe")) + sub("@ " + fm(x.get("be"))), -1),
+        ("Rel B/E", need("torbe"), lambda x: fp(x.get("torbe")) + sub("@ " + fm(x.get("rbe"))), -1),
         ("P(B/E)", g("prbe"), lambda x: pc(x.get("prbe")), 1),
         ("Sell Ann", lambda x: sell_view(x, budget, onb), lambda x: pc(sell_view(x, budget, onb)) + sub(
             f"on ${budget:,.0f}" if onb and budget else "per contract"), 1),
@@ -1156,6 +1170,9 @@ with tab_scr:
         st.caption("With fee f per share (fee ÷ 100) paid on open and close: Calls B/E = K + P + 2f, "
                    "2x = K + 2P + 3f (net proceeds double total cost). Puts: B/E = K − P − 2f, 2x = K − 2P − 3f "
                    "(intrinsic at expiry). "
+                   "Rel B/E (stock-replacement hurdle) = price where the option's P&L equals the same money in "
+                   "shares (puts: short), c = P + f, g = e^(qT) for dividends: calls (K + f) ÷ (1 − c·g/S), "
+                   "puts (K − f − 2c) ÷ (1 − c·g/S). "
                    "2X Ann = ln(2x level / spot) ÷ √T (years), annualized like volatility so expiries compare; "
                    "2X/HV = that ÷ 1y HV = σ-moves needed. "
                    "Moneyness = % OTM (calls K/S − 1, puts 1 − K/S; negative = ITM). "
