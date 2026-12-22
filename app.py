@@ -22,7 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
-VERSION = "1.2.0"                     # bump on each change
+VERSION = "1.4.0"                     # bump on each change
 NY = ZoneInfo("America/New_York")
 TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
@@ -112,14 +112,25 @@ CSS = """<style>
 .inf{font-family:monospace;font-size:.75em;opacity:.75}
 .cap{font-size:.875rem;opacity:.6;margin:-.25rem 0 .25rem}
 [title]{cursor:help}
-/* saved-contract comparison table */
-.cmpw{overflow-x:auto;-webkit-overflow-scrolling:touch}
-.cmp{width:100%;table-layout:fixed;border-collapse:collapse;font-family:monospace;font-size:.85em;margin:0}
-.cmp th,.cmp td{padding:3px 5px;border:0;border-bottom:1px solid rgba(128,128,128,.2);text-align:right;vertical-align:top}
-.cmp th:first-child,.cmp td:first-child{width:84px;text-align:left;opacity:.7}
-.cmp td small,.cmp th small{display:block;opacity:.6;font-size:.8em;font-weight:400}
-.cmp td.w{color:#14c38e;font-weight:700;background:rgba(20,195,142,.08)}
-.cmp td.l{color:#f26b7f;font-weight:700;background:rgba(242,107,127,.08)}
+/* compact table: columns shrink with the page and wrap to a 2nd line when narrow, so it never scrolls sideways */
+.ot{container-type:inline-size}
+.tb{--c:72px;font-size:13px;line-height:1.15;font-variant-numeric:tabular-nums}.tb.sv{--c:90px}
+.rw{display:grid;grid-template-columns:22px var(--c) repeat(var(--w),minmax(0,64px));align-items:center;
+    padding:1px 0;border-bottom:1px solid rgba(128,128,128,.2);cursor:pointer}
+.rw>:nth-child(-n+2){grid-row:span var(--wr)}
+.rw>div{min-width:0;text-align:right;padding:0 1px}
+.rw>div:nth-child(2){text-align:left}
+.rw b,.rw small,.hd div{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rw b{font-weight:600}.rw small{font-size:.8em;opacity:.65}
+.rw .hl{background:rgba(20,195,142,.14)}
+.hd{font-size:.68em;opacity:.65;cursor:default}
+.rw button{border:0;background:none;color:inherit;font-size:15px;line-height:1;padding:0;cursor:pointer;align-self:stretch}
+.rw button small{font-size:9px}.tb button.on{color:#14c38e}
+.dt{padding:3px 0 6px}.dt .tl{font-size:15px}
+.dt>button{border:1px solid rgba(128,128,128,.4);border-radius:8px;background:none;color:inherit;font-size:14px;
+    padding:4px 14px;margin:6px 6px 0 0;cursor:pointer}
+@container (max-width:560px){.tb{--c:64px;font-size:12px}.tb.sv{--c:80px}
+  .rw{grid-template-columns:22px var(--c) repeat(var(--s),minmax(0,1fr))}.rw>:nth-child(-n+2){grid-row:span var(--sr)}}
 </style>"""
 
 
@@ -341,7 +352,7 @@ def _quote(sym, ttl=TTL_FETCH):
     md = safe(lambda: t.history_metadata) or {}
     close = h["Close"].dropna() if "Close" in h else pd.Series(dtype=float)
     price = num(safe(lambda: md["regularMarketPrice"])) or (float(close.iloc[-1]) if len(close) else None)
-    chains, cerr, tcb = None, None, None
+    chains, cerr, tcb, cp = None, None, None, None
     if not exps:
         try:
             tcb, chains, cp = _cboe_get(sym, ttl)
@@ -367,6 +378,7 @@ def _quote(sym, ttl=TTL_FETCH):
         prev = close.iloc[-1] if mday and close.index[-1].date() < mday else close.iloc[-2]
     return {
         "chains": chains, "src": "Cboe" if chains else "Yahoo", "tc": tcb if chains else None,
+        "cspot": cp,  # spot in the Cboe download (same delay as its quotes)
         "name": safe(lambda: md.get("shortName") or md.get("longName")),
         "price": price,
         "chg": (price / prev - 1) * 100 if price and prev else None,
@@ -397,9 +409,9 @@ def _chain(sym, exp, ttl=TTL_FETCH):
 
 
 def _rate():
-    """13-week T-bill yield (^IRX) as continuous rate."""
+    """13-week T-bill (^IRX = bank-discount rate, 91/360) as continuous rate."""
     c = yf.Ticker("^IRX").history(period="5d")["Close"].dropna()
-    return math.log1p(float(c.iloc[-1]) / 100)
+    return -math.log(1 - float(c.iloc[-1]) / 100 * 91 / 360) * 365 / 91
 
 
 def load_data(sym, exp=None, force=False, mindte=180, force_chain=None):
@@ -416,7 +428,7 @@ def load_data(sym, exp=None, force=False, mindte=180, force_chain=None):
     if exp not in exps:
         exp = default_exp(exps, mindte)
     if q.get("chains"):  # Cboe: every expiry came with the quote
-        (calls, puts), uspot, src, tc, n2 = q["chains"][exp], None, "Cboe", q.get("tc") or tq, None
+        (calls, puts), uspot, src, tc, n2 = q["chains"][exp], q.get("cspot"), "Cboe", q.get("tc") or tq, None
     else:  # tc = when the chain itself was downloaded (a Cboe download can be reused)
         (calls, puts, uspot, src, tc), _, n2 = yahoo(
             ("c", sym, exp), lambda: _chain(sym, exp, ttl_c), ttl_c, cost=1,
@@ -425,7 +437,9 @@ def load_data(sym, exp=None, force=False, mindte=180, force_chain=None):
         rate = yahoo(("rate",), _rate, TTL_RATE, cost=1)[0]
     except Exception:
         rate = RATE_FALLBACK
-    return dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=uspot or q["price"], src=src,
+    # spot taken with the chain, so it matches the quotes; both after the same close -> official close
+    spot = q["price"] if quote_time(tq) == quote_time(tc) else uspot or q["price"]
+    return dict(sym=sym, q=q, exp=exp, calls=calls, puts=puts, spot=spot, src=src,
                 rate=rate, fetched=min(tq, tc), tc=tc, cached=min(tq, tc) < t0, note=n1 or n2)
 
 
@@ -524,7 +538,8 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv
     df.loc[df["p"] < 0.95 * intr, "p"] = np.nan          # below intrinsic = stale quote
     p = df["p"].to_numpy(float)
     # breakeven & 2x level at expiry, net of open+close fees (2x: proceeds − f = 2(p + f))
-    be, t2 = K + sg * (p + 2 * f), K + sg * (2 * p + 3 * f)
+    # Bid basis = seller: fees shrink the credit, so B/E is where credit − 2f is used up
+    be, t2 = K + sg * (p + (-2 if basis == "Bid" else 2) * f), K + sg * (2 * p + 3 * f)
     t2 = np.where(t2 > 0, t2, np.nan)
     df["be"], df["t2"] = be, t2
     df["tobe"], df["to2"] = be / S0 - 1, t2 / S0 - 1
@@ -602,7 +617,8 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv
 
 def keys(rows, sym, exp, call):
     """Stable contract key; :g rounded strikes >6 digits, and ^SPX can list SPX & SPXW at one strike."""
-    k = pd.Series([f"{sym}|{exp}|{'C' if call else 'P'}|{x:.10g}" for x in rows["strike"]], index=rows.index)
+    k = pd.Series([f"{sym}|{exp}|{'C' if call else 'P'}|{x:.10g}" for x in rows["strike"]], index=rows.index,
+                  dtype=str)  # str even when empty (pandas 3: object + str raises)
     dup = k.duplicated(keep=False)
     return k.where(~dup, k + "|" + rows["contractSymbol"].astype(str))
 
@@ -642,6 +658,11 @@ def fm(x):
     return "—" if x is None or pd.isna(x) else f"${x:,.2f}"
 
 
+def fk(x):
+    """Strike without trailing zeros: $180, $182.5."""
+    return fm(x).rstrip("0").rstrip(".") if nn(x) is not None else "—"
+
+
 def fn(x):
     """Compact count: 999, 1.2k, 12k, 1.2M."""
     if x is None or pd.isna(x):
@@ -664,7 +685,8 @@ TIPS = {
     "2x": "Move the stock needs by expiry for the option to be worth 2x what you paid, after fees. @ = stock price needed.",
     "ann": "Move to 2X as a log return, annualized like volatility (divided by the square root of years) so different expiries compare. Lower = easier.",
     "z": "Move to 2X measured in the stock's 1-year volatility (sigma). Lower = more reachable.",
-    "be": "Move the stock needs by expiry to break even, after fees. @ = break-even price.",
+    "be": "Move the stock needs by expiry to break even, after fees. "
+          "On the Bid (sell) basis: where the seller starts losing. @ = break-even price.",
     "rbe": "Relative breakeven (stock-replacement hurdle): move the stock needs by expiry for the option to "
            "beat putting the same money in shares (puts: shorting them), after fees and dividends. "
            "B/E is where profit is $0; this is where the leverage starts to pay. @ = stock price needed.",
@@ -706,15 +728,14 @@ PAGES = {"buy": (["2x", "ann", "z", "be", "rbe", "iv", "lam", "mny", "vo"],
                   ["2x", "ann", "z", "lam", "iv20", "skew", "prbe", "spread", "emove"])}
 
 
-def tiles(d, hl, side="buy"):
-    """Two swipeable 3x3 pages in the space of one (next page peeks at the right edge).
-    The page holding the ranked value comes first. Missing keys (old saves) show —."""
+def tile_vals(d):
+    """{tile id: (label, value, sub)}. Missing keys (old saves) show —."""
     g = d.get
     ok = lambda x: x is not None and not pd.isna(x)
     fx = lambda v, suf, nd=2: f"{v:.{nd}f}{suf}" if ok(v) else "—"
     p1 = lambda v: f"{v * 100:.1f}%" if ok(v) else "—"
     m, v, oi, th = g("mny"), g("volume"), g("openInterest"), g("theta")
-    T_ = {  # id: (label, value, sub)
+    return {
         "2x": ("% TO 2X", fp(g("to2")), "@ " + fm(g("t2"))),
         "ann": ("2X ANN", fp(g("ann2")), "÷√T, log"),
         "z": ("2X / HV", fx(g("z2"), "σ"), "HV " + fp(g("hv"), False)),
@@ -735,12 +756,88 @@ def tiles(d, hl, side="buy"):
         "spread": ("SPREAD", p1(g("spread")), "bid-ask"),
         "emove": ("EXP MOVE", "±" + fm(g("emove")), "±" + p1(g("emovep"))),
     }
+
+
+def tiles(d, hl, side="buy"):
+    """Two swipeable 3x3 pages in the space of one (next page peeks at the right edge).
+    The page holding the ranked value comes first."""
+    T_ = tile_vals(d)
     t = lambda i: (f'<div class="tl{" hl" if hl == i else ""}"{tip(i)}><small>{T_[i][0]}</small>'
                    f'<b>{T_[i][1]}</b><small>{T_[i][2]}</small></div>')
     pages = PAGES.get(side, PAGES["buy"])
     if hl in pages[1]:
         pages = pages[::-1]
     return '<div class="tp">' + "".join('<div class="tg">' + "".join(t(i) for i in pg) + "</div>" for pg in pages) + "</div>"
+
+
+# ---------- compact table ----------
+# table columns for the picker (id -> name); contract + moneyness always show
+COLS = {"ask": "Ask", "bid": "Bid", "ann": "2X Ann", "rbe": "Rel B/E", "iv": "IV / HV", "iv20": "IV / HV20",
+        "skew": "Skew", "fair": "vs HV fair", "z": "2X / HV", "vo": "Vol / OI", "price": "Price (basis)",
+        "2x": "% to 2X", "be": "% to B/E", "prbe": "P(B/E)", "sell": "Sell Ann", "sig": "σ OTM", "pw": "P(worthless)",
+        "th": "Theta / day", "lam": "Lambda Λ", "spread": "Spread", "emove": "Exp move"}
+COLS0 = list(COLS)[:10]      # default columns
+PER_LINE = (11, 5)           # value columns per line: wide page, phone
+TABLE = st.components.v2.component("opt_table", html='<div class="ot"></div>', isolate_styles=False, js="""
+export default function({data, parentElement, setTriggerValue}) {
+  const el = parentElement.querySelector('.ot');
+  const open = el._open ??= new Set();                      // expanded rows survive reruns
+  el.innerHTML = data;
+  const sync = () => el.querySelectorAll('.dt').forEach(d => d.hidden = !open.has(d.dataset.k));
+  sync();
+  el.onclick = e => {
+    const b = e.target.closest('[data-act]');
+    if (b) return setTriggerValue('tap', {act: b.dataset.act, k: b.dataset.k});  // buttons -> Python
+    const k = e.target.closest('.rw[data-k]')?.dataset.k;
+    if (!k) return;
+    open.has(k) ? open.delete(k) : open.add(k);             // row -> show/hide its tiles
+    sync();
+  };
+}""")
+
+
+def act_btn(act, k, txt, on=False):
+    return f'<button data-act="{act}" data-k="{hesc(k, quote=True)}"{" class=on" if on else ""}>{txt}</button>'
+
+
+def table_cells(d):
+    """tile_vals plus ask/bid/price, with sub-lines short enough for the table."""
+    g, V = d.get, tile_vals(d)
+    ok = lambda x: x is not None and not pd.isna(x)
+    usd = lambda x, f: f"${x * 100 + f:,.0f}" if ok(x) else "—"    # $ per contract after the opening fee
+    fee, sub = g("fee") or 0, lambda i, t: V.update({i: (*V[i][:2], t)})
+    ask = g("ask", g("p") if g("basis") == "Ask" else None)       # old saves have no ask
+    V["ask"], V["bid"] = ("ASK", fm(ask), usd(ask, fee)), ("BID", fm(g("bid")), usd(g("bid"), -fee))
+    V["price"] = ("PRICE", fm(g("p")), (g("basis") or "").lower())
+    V["vo"] = ("VOL / OI", V["vo"][2].replace("V/OI ", ""), V["vo"][1])   # ratio over volume/OI
+    V["pw"] = ("P(OTM)", *V["pw"][1:])
+    sub("ann", V["2x"][2])                                        # 2X stock price
+    sub("sig", "P " + V["pw"][1])
+    sub("fair", fm(g("fairhv")))
+    sub("prbe", "past B/E")
+    sub("skew", f"ATM {g('iv') / g('skew') * 100:.1f}%" if ok(g("iv")) and ok(g("skew")) else "—")
+    return V
+
+
+def table_html(rows, hl, cols, cls=""):
+    """Two-line rows sized to the page, never wider. rows: (key, values, button, contract (big, small), detail html).
+    cols: picked column ids; the ranked value is added in front if it isn't one of them."""
+    cols = list(cols) or COLS0
+    if hl and hl != "mny" and hl not in cols:              # moneyness is already under the strike
+        cols = [hl] + cols
+    cut = lambda t: re.sub(r"(\$[\d,]*,\d{3})\.\d+", r"\1", t)  # $1,234.56 -> $1,234
+    cell = lambda big, small, on: f'<div{" class=hl" if on else ""}><b>{cut(big)}</b><small>{cut(small)}</small></div>'
+    out = ""
+    for k, d, btn, con, det in rows:
+        V, k = table_cells(d), hesc(k, quote=True)
+        out += (f'<div class="rw" data-k="{k}">{btn}{cell(*con, hl == "mny")}'
+                + "".join(cell(*V[c][1:], c == hl) for c in cols)
+                + f'</div><div class="dt" data-k="{k}" hidden>{det}</div>')
+    lbl = table_cells({})
+    head = "".join(f'<div{tip({"price": "prem"}.get(c, c))}>{lbl[c][0]}</div>' for c in cols)
+    (w, wr), (n, nr) = ((min(len(cols), m), -(-len(cols) // m)) for m in PER_LINE)  # columns, lines
+    return (f'<div class="tb {cls}" style="--w:{w};--wr:{wr};--s:{n};--sr:{nr}">'
+            f'<div class="rw hd"><div></div><div>CONTRACT</div>{head}</div>{out}</div>')
 
 
 def sell_view(x, budget, onb):
@@ -1026,9 +1123,15 @@ ss.setdefault("w_budget_c", ss.budget)
 ss.setdefault("f_sym", st.query_params.get("t", "NVDA"))
 ss.setdefault("f_mindte", 180)
 ss.setdefault("saved", [])
+ss.setdefault("w_cols", COLS0)
+ss.runs = ss.get("runs", 0) + 1
+if ss.runs <= 3:  # page load reruns itself once (localStorage); re-send values or widgets can reset to 0 / first option
+    for k in [k for k in ss if str(k).startswith(("w_", "f_", "flt_")) and k not in ("w_hide", "w_n")]:
+        ss[k] = ss[k]
 html(CSS)
 storage_sync()
 html(f'### 📈 2X Option Ranker <small style="opacity:.5;font-weight:400">v{VERSION}</small>')
+tbl = st.toggle("Compact table", key="w_tbl", help="Cards ↔ table. In the table, tap a row for all its values.")
 tab_scr, tab_sav = st.tabs(["Screener", "Saved"])
 
 with tab_scr:
@@ -1061,6 +1164,8 @@ with tab_scr:
         onb = st.toggle("Sell Ann on budget", key="w_onb",
                         help="On: annual return on the whole budget (whole contracts, fees, idle cash). "
                              "Off: per contract.")
+        st.multiselect("Compact table columns", list(COLS), key="w_cols", format_func=COLS.get,
+                       help="Shown in the order you pick them. Contract always shows; empty = default columns.")
         st.button("🧹 Clear all cache", on_click=clear_all_cache, width="stretch",
                   help="Forget all cached Yahoo/Cboe data and Yahoo's saved login, for everyone on this server")
     # filters on any ranked value/ratio: (column, min, max) in raw units
@@ -1089,7 +1194,8 @@ with tab_scr:
         call = typ == "Calls"
         rows, T, Fp, qe = analyze(D, call, basis, fee, budget, onb)
         F = S0 * math.exp((r - qe) * T)
-        st.metric(q["name"] or D["sym"], fm(S0), None if q["chg"] is None else f"{q['chg']:+.2f}%")
+        st.metric(q["name"] or D["sym"], fm(S0),
+                  None if q["chg"] is None else f"{((1 + q['chg'] / 100) * S0 / q['price'] - 1) * 100:+.2f}%")
         qtxt = f"Carry q {qe * 100:.2f}% (put-call parity)" if Fp else \
             f"Div yield {qe * 100:.2f}% (TTM {fm(q['div_ttm'])})"
         sp = lambda txt, t: f'<span title="{hesc(t, quote=True)}">{txt}</span>'
@@ -1165,11 +1271,34 @@ with tab_scr:
             st.caption("From Saved:")
             show("★", r_, "f")
         shown = rows if n == "All" else rows.head(n)
-        for i, r_ in enumerate(shown.itertuples()):
-            show(f"#{i + 1}", r_, "l")
+        if tbl and len(shown):
+            def trow(i, r_):
+                d = dict(r_._asdict(), fee=fee, basis=basis, sell_tag=f"on {bk}" if onb else "per contract")
+                det = tiles(d, hl, side)
+                if onb:
+                    d["sell_tag"] = f"{r_.nct:.0f}ct"
+                on = r_.key in saved_keys
+                return (r_.key, d, act_btn("save", r_.key, f'{"★" if on else "☆"}<small>{i}</small>', on),
+                        (f'{fk(r_.strike)} <span class="{"c" if call else "p"}">{"C" if call else "P"}</span>',
+                         f'{abs(r_.mny) * 100:.1f}% {"ITM" if r_.itm else "OTM"}'), det)
+
+            def tap_scr():  # ☆ tapped
+                r_ = next(rows[rows["key"] == ss.tbl_scr.tap["k"]].itertuples(), None)
+                if r_:
+                    save_contract(contract_item(r_, D, call, basis, fee))
+
+            TABLE(data=table_html([trow(i, r_) for i, r_ in enumerate(shown.itertuples(), 1)],
+                                  {"ask": "ask", "bid": "bid", "strike": "mny",
+                                   "p": {"Ask": "ask", "Bid": "bid"}.get(basis, "price")}.get(col, hl), ss.w_cols),
+                  key="tbl_scr", on_tap_change=tap_scr)
+            st.caption("Tap a row for all values, ☆ to save. Under Ask/Bid: $ per contract after the fee. "
+                       "Pick columns in Settings.")
+        else:
+            for i, r_ in enumerate(shown.itertuples()):
+                show(f"#{i + 1}", r_, "l")
         st.caption("With fee f per share (fee ÷ 100) paid on open and close: Calls B/E = K + P + 2f, "
                    "2x = K + 2P + 3f (net proceeds double total cost). Puts: B/E = K − P − 2f, 2x = K − 2P − 3f "
-                   "(intrinsic at expiry). "
+                   "(intrinsic at expiry). Bid basis = seller: B/E = K + P − 2f calls, K − P + 2f puts. "
                    "Rel B/E (stock-replacement hurdle) = price where the option's P&L equals the same money in "
                    "shares (puts: short), c = P + f, g = e^(qT) for dividends: calls (K + f) ÷ (1 − c·g/S), "
                    "puts (K − f − 2c) ÷ (1 − c·g/S). "
@@ -1239,7 +1368,32 @@ with tab_sav:
                "% to Double": lambda x: nz(None if x["to2"] is None else (1 if x["type"] == "C" else -1) * x["to2"]),
                "Sell Ann.": lambda x: -(sell_view(x, ss.budget, ss.w_onb) or 0), "Ticker": lambda x: (x["sym"], x["exp"], x["K"])}[sort]
         st.caption(f"{len(sv)} saved · stored in this browser")
-        for s in sorted(sv, key=key):
+        sview = lambda s: dict(s, sell=sell_view(s, ss.budget, ss.w_onb),
+                               sell_tag=f"on ${ss.budget:,.0f}" if ss.w_onb else "per contract")
+        if tbl:
+            def srow(s):
+                d, k, e = sview(s), s["k"], date.fromisoformat(s["exp"])
+                det = tiles(d, None, "sell" if s.get("basis") == "Bid" else "buy") + act_btn("open", k, "Open") + \
+                    act_btn("rm", k, "Remove")
+                if ss.w_onb:
+                    d["sell_tag"] = "on $" + fn(ss.budget)
+                return (k, d, act_btn("cmp", k, "✓" if k in pick else "⇄", k in pick),
+                        (f'{hesc(s["sym"])} {fk(s["K"])} <span class="{s["type"].lower()}">{s["type"]}</span>',
+                         f"{e:%b %d '%y} · " + ("exp" if dte(s["exp"]) < 0 else f'{dte(s["exp"])}d')), det)
+
+            def tap_sav():
+                t = ss.tbl_sav.tap
+                s = next((x for x in ss.saved if x["k"] == t["k"]), None)
+                if s:
+                    {"open": lambda: open_saved(s), "rm": lambda: remove_saved(s["k"]),
+                     "cmp": lambda: toggle_cmp(s["k"])}[t["act"]]()
+
+            shl = {"2X / HV": "z", "2X Ann.": "ann", "% to Double": "2x", "Sell Ann.": "sell"}.get(sort)
+            TABLE(data=table_html([srow(s) for s in sorted(sv, key=key)], shl, ss.w_cols, "sv"),
+                  key="tbl_sav", on_tap_change=tap_sav)
+            st.caption("Tap a row for all values, Open and Remove. ⇄ adds it to the comparison. "
+                       "Pick columns in Screener → Settings.")
+        for s in [] if tbl else sorted(sv, key=key):
             with st.container(border=True):
                 C = s["type"] == "C"
                 d = dte(s["exp"])
@@ -1248,9 +1402,7 @@ with tab_sav:
                      f'<span class="cy">{fm(s["p"])} <small style="opacity:.6">{s["basis"].lower()}</small></span></div>'
                      f'<div class="inf">{date.fromisoformat(s["exp"]):%b %d, %Y} ({"expired" if d < 0 else f"{d}d"}) · '
                      f'spot at save {fm(s["spot"])} · saved {datetime.fromtimestamp(s["at"], user_tz()):%b %d}</div>'
-                     + tiles(dict(s, sell=sell_view(s, ss.budget, ss.w_onb),
-                                  sell_tag=f"on ${ss.budget:,.0f}" if ss.w_onb else "per contract"),
-                             None, "sell" if s.get("basis") == "Bid" else "buy"))
+                     + tiles(sview(s), None, "sell" if s.get("basis") == "Bid" else "buy"))
                 with st.container(horizontal=True):
                     st.button("Open", key=f"op_{s['k']}", on_click=open_saved, args=(s,), width="stretch",
                               help="Open in Screener")
