@@ -22,7 +22,7 @@ from streamlit_js_eval import streamlit_js_eval
 
 st.set_page_config(page_title="2X Option Ranker", page_icon="📈", layout="centered")
 
-VERSION = "1.4.0"                     # bump on each change
+VERSION = "1.5.0"                     # bump on each change
 NY = ZoneInfo("America/New_York")
 TTL_FETCH = 12 * 3600                 # reuse a searched ticker/chain this long unless forced (s)
 TTL_RATE = 6 * 3600                   # risk-free rate refresh (s)
@@ -77,6 +77,7 @@ MODES = {
     "Buy puts": dict(type="Puts", basis="Ask", mny="All", mindte=180,
                      rank="2X Ann. (move to 2X ÷ √T)", order="Asc", flt={}),
 }
+PAYS = ["Dividends only", "Option-implied", "None (like Yahoo)"]  # payout assumption; first = default
 BUDGET0 = 5000  # default budget ($) for return-on-budget
 CMP_MAX = 6     # most saved contracts compared at once
 TILE_OF = {"need2": "2x", "ann2": "ann", "z2": "z", "needbe": "be", "sell": "sell", "bid": "sell", "ivhv": "iv",
@@ -498,37 +499,50 @@ def quotes(df):
 
 
 def own_iv(df, S0, T, r, q, call):
-    """IV from mid, else a fresh last trade (stale lasts vs. today's spot give bogus IVs)."""
-    _, _, _, mid, fresh = quotes(df)
-    iv = implied_vol(mid.fillna(fresh).to_numpy(float), S0, df["strike"].to_numpy(float), T, r, q, call)
-    return pd.Series(iv, index=df["strike"].to_numpy(float)).groupby(level=0).mean()
+    """Strike -> iv (from mid, else a fresh last trade: stale lasts give bogus IVs) and err (± from the bid-ask)."""
+    bid, ask, _, mid, fresh = quotes(df)
+    K = df["strike"].to_numpy(float)
+    vol = lambda x: implied_vol(x.to_numpy(float), S0, K, T, r, q, call)
+    iv, hi, lo = vol(mid.fillna(fresh)), vol(ask), vol(bid)
+    lo = np.where(np.isnan(lo) & bid.notna().to_numpy(), 0, lo)   # bid below model value: IV could be ~0
+    return pd.DataFrame({"iv": iv, "err": (hi - lo) / 2}, index=K).groupby(level=0).mean()
 
 
-def smile(calls, puts, S0, T, r, q):
-    """Strike -> IV taken from the OTM side (calls K >= F, puts K < F), else the other side.
-    ITM quotes are wide and carry early-exercise premium, which a European model reads as extra IV."""
-    ic, ip = own_iv(calls, S0, T, r, q, True), own_iv(puts, S0, T, r, q, False)
-    k = ic.index.union(ip.index)
-    ic, ip = ic.reindex(k), ip.reindex(k)
+def smile(calls, puts, S0, T, r, q, side=None, wide=False):
+    """Strike -> iv, err from the OTM side (calls K >= F, puts K < F), else the other side.
+    ITM quotes are wide and carry early-exercise premium, which a European model reads as extra IV.
+    side "C"/"P": each contract's own quotes only. wide: err = the wider of the call's and put's margins."""
+    c, p = own_iv(calls, S0, T, r, q, True), own_iv(puts, S0, T, r, q, False)
+    if side:
+        return c if side == "C" else p
+    k = c.index.union(p.index)
+    c, p = c.reindex(k), p.reindex(k)
     F = S0 * math.exp((r - q) * T)
-    return pd.Series(np.where(k >= F, ic.fillna(ip), ip.fillna(ic)), index=k)
+    use_c = np.where(k >= F, c["iv"].notna(), p["iv"].isna())
+    d = pd.DataFrame({x: np.where(use_c, c[x], p[x]) for x in ("iv", "err")}, index=k)
+    if wide:
+        d["err"] = pd.concat([c["err"], p["err"]], axis=1).max(axis=1, skipna=False)
+    return d
 
 
 def parity_fwd(calls, puts, S0, T, r, n=6):
-    """Forward from put-call parity F = K + e^(rT)(C - P); median of the n two-sided strikes nearest spot.
+    """(F, ±error) from put-call parity F = K + e^(rT)(C - P); median of the n two-sided strikes nearest spot.
     Exact for European index options; for VIX it recovers the futures price the options settle against."""
-    mid = lambda d: quotes(d)[3].groupby(d["strike"]).mean()
-    x = (mid(calls) - mid(puts)).dropna()
+    def side(d):
+        bid, ask, _, mid, _ = quotes(d)
+        return pd.DataFrame({"m": mid, "h": (ask - bid) / 2}).groupby(d["strike"]).mean()
+    c, p = side(calls), side(puts)
+    x = pd.DataFrame({"m": c["m"] - p["m"], "h": c["h"] + p["h"]}).dropna()
     if x.empty:
-        return None
+        return None, None
     x = x.iloc[np.argsort(np.abs(x.index.to_numpy(float) - S0))[:n]]
-    F = float(np.median(x.index.to_numpy(float) + math.exp(r * T) * x.to_numpy(float)))
-    return F if 0.5 < F / S0 < 2 else None
+    F = float(np.median(x.index.to_numpy(float) + math.exp(r * T) * x["m"].to_numpy(float)))
+    return (F, float(x["h"].median()) / math.sqrt(len(x))) if 0.5 < F / S0 < 2 else (None, None)
 
 
-def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv20=None):
+def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv20=None, qd=None):
     """fee: $ per contract, charged on open and on close. budget: $ for whole-contract return on budget.
-    onb: Sell Ann on the budget (True) or per contract (False)."""
+    onb: Sell Ann on the budget (True) or per contract (False). qd: dividend yield shares earn (Rel B/E), default q."""
     df = df.copy()
     f = fee / 100                                          # fee per share
     bid, ask, last, mid, _ = quotes(df)
@@ -546,7 +560,7 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv
     df["needbe"], df["need2"] = sg * df["tobe"], sg * df["to2"]  # move needed in favorable direction
     # relative B/E: option P&L = same $ in shares (puts: short); c = cost/share, g = dividend growth
     # sg(S−K) − f − c = sg·(c/S0)(g·S − S0)  →  S = (K + sg(f + c) − c) / (1 − c·g/S0)
-    c, g = p + f, math.exp(q * T)
+    c, g = p + f, math.exp((q if qd is None else qd) * T)
     with np.errstate(all="ignore"):
         rbe = (K + sg * (f + c) - c) / (1 - c * g / S0)
     rbe = np.where((c * g < S0) & (rbe > 0), rbe, np.nan)  # cost ≥ spot: never beats shares
@@ -561,7 +575,8 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv
     df["mny"] = sg * (K / S0 - 1)                          # % OTM (negative = ITM)
     # IV from the OTM side of the smile (BSM w/ rate & q); fallback to Yahoo IV
     yiv = df["impliedVolatility"].where(df["impliedVolatility"].between(0.005, 5))
-    df["iv"] = df["strike"].astype(float).map(sm).fillna(yiv)
+    df["iv"] = df["strike"].astype(float).map(sm["iv"]).fillna(yiv)
+    df["iverr"] = df["strike"].astype(float).map(sm["err"])
     sig = df["iv"].to_numpy(float)
     with np.errstate(all="ignore"):
         sq = sig * np.sqrt(T)
@@ -602,7 +617,7 @@ def enrich(df, sm, S0, hv, call, basis, T, r, q, fee=0.0, budget=0, onb=True, hv
         df["thp"] = df["theta"] / df["p"]                  # as % of premium
         df["hv20"] = hv20
         df["ivhv20"] = df["iv"] / hv20 if hv20 else np.nan
-        sv = sm.dropna().sort_index()
+        sv = sm["iv"].dropna().sort_index()
         atm = float(np.interp(F, sv.index.to_numpy(float), sv.to_numpy(float))) if len(sv) else np.nan
         df["skew"] = df["iv"] / atm                        # this strike's IV ÷ ATM IV
         df["emove"] = S0 * atm * np.sqrt(T)                # ±1σ expected move to expiry ($)
@@ -623,23 +638,36 @@ def keys(rows, sym, exp, call):
     return k.where(~dup, k + "|" + rows["contractSymbol"].astype(str))
 
 
-def analyze(D, call, basis, fee, budget, onb):
-    """Enriched calls or puts for a loaded chain (same math everywhere). Returns rows, T, parity fwd, carry q."""
-    q, S0, r = D["q"], D["spot"], D["rate"]
+def analyze(D, call, basis, fee, budget, onb, pay=PAYS[0]):
+    """Enriched calls or puts for a loaded chain (same math everywhere).
+    Returns rows, T, parity fwd (if used), carry q, option-implied carry (if it contradicts dividends)."""
+    q, S0, r, idx = D["q"], D["spot"], D["rate"], D["sym"].lstrip("^") in INDEX
     T = years_to(D["exp"], quote_time(D.get("tc", D["fetched"])))  # from when quotes were taken
-    # European index options (and VIX, priced off futures): take the forward from put-call parity
-    Fp = parity_fwd(D["calls"], D["puts"], S0, T, r) if D["sym"].lstrip("^") in INDEX else None
-    qe = r - math.log(Fp / S0) / T if Fp else q["q"]
-    sm = smile(D["calls"], D["puts"], S0, T, r, qe)
-    rows = enrich(D["calls"] if call else D["puts"], sm, S0, q["hv"], call, basis, T, r, qe, fee, budget, onb,
-                  q.get("hv20"))
+    df = D["calls"] if call else D["puts"]
+    side, qe, qi = None, q["q"], None
+    # Forward priced in by the options (put-call parity). Indices always use it (European; VIX is priced off futures)
+    Fp, e = parity_fwd(D["calls"], D["puts"], S0, T, r)
+    if Fp:
+        gap = Fp - S0 * math.exp((r - q["q"]) * T)            # < 0: options price in more than trailing dividends
+        if idx or abs(gap) > e + 0.25 * S0 * (math.exp(r * T) - 1):  # beyond quote noise + early exercise
+            qi = r - math.log(Fp / S0) / T
+    # carry can't be below real dividends, so an implied payout under the trailing one = one-off dividend: use implied
+    qd = qi if qi is not None and (idx or gap > 0) else q["q"]
+    if idx or pay != PAYS[2]:
+        qe = qi if qi is not None and pay == PAYS[1] else qd
+        if qi is not None and qe != qi:                       # calls and puts disagree: use each one's own quotes
+            side, df = "C" if call else "P", df.assign(impliedVolatility=np.nan)  # no Yahoo IV (ignores dividends)
+    else:
+        qe, side = 0.0, "C" if call else "P"
+    sm = smile(D["calls"], D["puts"], S0, T, r, qe, side, qi is not None and not idx)
+    rows = enrich(df, sm, S0, q["hv"], call, basis, T, r, qe, fee, budget, onb, q.get("hv20"), qd)
     rows["key"] = keys(rows, D["sym"], D["exp"], call)
-    return rows, T, Fp, qe
+    return rows, T, Fp if qe == qi else None, qe, qi
 
 
 SAVE_COLS = ["p", "to2", "t2", "tobe", "be", "torbe", "rbe", "sell", "bid", "ask", "prbe", "iv", "ivhv", "delta", "ann2", "z2", "hv",
              "mny", "lam", "volume", "openInterest", "sell_ct", "sigotm", "pw", "fair", "fairhv", "theta", "thp",
-             "hv20", "ivhv20", "skew", "spread", "emove", "emovep"]
+             "hv20", "ivhv20", "skew", "spread", "emove", "emovep", "iverr"]
 
 
 def contract_item(r_, D, call, basis, fee):
@@ -691,7 +719,8 @@ TIPS = {
            "beat putting the same money in shares (puts: shorting them), after fees and dividends. "
            "B/E is where profit is $0; this is where the leverage starts to pay. @ = stock price needed.",
     "sell": "Annualized return from selling at the bid if the stock is unchanged at expiry, after the fee and any intrinsic value given back. On budget: whole contracts your budget covers, idle cash earns nothing.",
-    "iv": "Implied volatility / 1-year historical volatility. Above 1 = priced for bigger swings than the stock has shown.",
+    "iv": "Implied volatility / 1-year historical volatility. Above 1 = priced for bigger swings than the stock has shown. "
+          "~ and ± = the bid-ask is too wide to pin the IV down.",
     "lam": "Leverage: % change in the option for a 1% move in the stock (delta x spot / price).",
     "mny": "% out of the money (calls: strike above the stock; puts: below). Negative = in the money.",
     "vo": "Today's volume / open interest. Higher = more liquid; V/OI = today's activity vs open positions.",
@@ -735,6 +764,11 @@ def tile_vals(d):
     fx = lambda v, suf, nd=2: f"{v:.{nd}f}{suf}" if ok(v) else "—"
     p1 = lambda v: f"{v * 100:.1f}%" if ok(v) else "—"
     m, v, oi, th = g("mny"), g("volume"), g("openInterest"), g("theta")
+    iv, err = g("iv"), g("iverr")
+    # bid-ask too wide to pin the IV down, or no two-sided quote (IV from a last trade); old saves have no iverr
+    rough = ok(iv) and (err > 0.15 * iv if ok(err) else "iverr" in d)
+    fr = lambda x: ("~" if rough and ok(x) else "") + fx(x, "x")
+    ivs = f"IV {iv * 100:.0f}±{err * 100:.0f}%" if rough and ok(err) else "IV " + p1(iv)
     return {
         "2x": ("% TO 2X", fp(g("to2")), "@ " + fm(g("t2"))),
         "ann": ("2X ANN", fp(g("ann2")), "÷√T, log"),
@@ -742,7 +776,7 @@ def tile_vals(d):
         "be": ("% TO B/E", fp(g("tobe")), "@ " + fm(g("be"))),
         "rbe": ("REL B/E", fp(g("torbe")), "@ " + fm(g("rbe"))),
         "sell": ("SELL ANN", fp(g("sell"), False), g("sell_tag") or "bid " + fm(g("bid"))),
-        "iv": ("IV / HV", fx(g("ivhv"), "x"), "IV " + p1(g("iv"))),
+        "iv": ("IV / HV", fr(g("ivhv")), ivs),
         "lam": ("LAMBDA Λ", fx(g("lam"), "x", 1), "Δ " + fx(g("delta"), "")),
         "mny": ("MONEYNESS", fp(m), "—" if not ok(m) else "ATM" if abs(m) <= 0.01 else "ITM" if m < 0 else "OTM"),
         "vo": ("VOL / OI", f"{fn(v)}/{fn(oi)}", f"V/OI {v / oi:.2f}" if ok(v) and ok(oi) and oi > 0 else "V/OI —"),
@@ -750,8 +784,8 @@ def tile_vals(d):
         "pw": ("P(WORTHLESS)", fp(g("pw"), False), "at expiry"),
         "fair": ("VS HV FAIR", fx(g("fair"), "x"), "fair " + fm(g("fairhv"))),
         "th": ("THETA/DAY", fp(g("thp")), (("−" if th < 0 else "+") + f"${abs(th):.2f}/d") if ok(th) else "—"),
-        "iv20": ("IV / HV20", fx(g("ivhv20"), "x"), "HV20 " + fp(g("hv20"), False)),
-        "skew": ("SKEW", fx(g("skew"), "x"), "IV ÷ ATM IV"),
+        "iv20": ("IV / HV20", fr(g("ivhv20")), "HV20 " + fp(g("hv20"), False)),
+        "skew": ("SKEW", fr(g("skew")), "IV ÷ ATM IV"),
         "prbe": ("P(B/E)", fp(g("prbe"), False), "risk-neutral"),
         "spread": ("SPREAD", p1(g("spread")), "bid-ask"),
         "emove": ("EXP MOVE", "±" + fm(g("emove")), "±" + p1(g("emovep"))),
@@ -804,7 +838,7 @@ def table_cells(d):
     """tile_vals plus ask/bid/price, with sub-lines short enough for the table."""
     g, V = d.get, tile_vals(d)
     ok = lambda x: x is not None and not pd.isna(x)
-    usd = lambda x, f: f"${x * 100 + f:,.0f}" if ok(x) else "—"    # $ per contract after the opening fee
+    usd = lambda x, f: f"${x * 100 + f:,.0f}".replace("$-", "−$") if ok(x) else "—"    # $ per contract after the opening fee
     fee, sub = g("fee") or 0, lambda i, t: V.update({i: (*V[i][:2], t)})
     ask = g("ask", g("p") if g("basis") == "Ask" else None)       # old saves have no ask
     V["ask"], V["bid"] = ("ASK", fm(ask), usd(ask, fee)), ("BID", fm(g("bid")), usd(g("bid"), -fee))
@@ -983,7 +1017,7 @@ def run_update(keys_):
         for x in items:
             call, b = x["type"] == "C", x.get("basis", "Ask")
             if (call, b) not in enriched:
-                enriched[call, b] = analyze(D, call, b, ss.w_fee, ss.budget, ss.w_onb)[0]
+                enriched[call, b] = analyze(D, call, b, ss.w_fee, ss.budget, ss.w_onb, ss.w_pay)[0]
             rows = enriched[call, b]
             m = rows[rows["key"] == x["k"]]
             if m.empty:
@@ -1124,6 +1158,7 @@ ss.setdefault("f_sym", st.query_params.get("t", "NVDA"))
 ss.setdefault("f_mindte", 180)
 ss.setdefault("saved", [])
 ss.setdefault("w_cols", COLS0)
+ss.setdefault("w_pay", PAYS[0])
 ss.runs = ss.get("runs", 0) + 1
 if ss.runs <= 3:  # page load reruns itself once (localStorage); re-send values or widgets can reset to 0 / first option
     for k in [k for k in ss if str(k).startswith(("w_", "f_", "flt_")) and k not in ("w_hide", "w_n")]:
@@ -1164,6 +1199,11 @@ with tab_scr:
         onb = st.toggle("Sell Ann on budget", key="w_onb",
                         help="On: annual return on the whole budget (whole contracts, fees, idle cash). "
                              "Off: per contract.")
+        pay = st.radio("Payout assumption", PAYS, horizontal=True, key="w_pay",
+                       help="Yearly payout used for IV, Skew, vs HV fair, Δ and probabilities. Dividends only: past 12 "
+                            "months (if options imply less, e.g. after a one-off dividend, theirs is used). "
+                            "Option-implied: dividends + borrow cost from call vs put prices. None: 0%, close to "
+                            "Yahoo's IV. Indices always use option-implied. Tap Update in Saved after changing it.")
         st.multiselect("Compact table columns", list(COLS), key="w_cols", format_func=COLS.get,
                        help="Shown in the order you pick them. Contract always shows; empty = default columns.")
         st.button("🧹 Clear all cache", on_click=clear_all_cache, width="stretch",
@@ -1192,18 +1232,24 @@ with tab_scr:
     else:
         q, S0, r = D["q"], D["spot"], D["rate"]
         call = typ == "Calls"
-        rows, T, Fp, qe = analyze(D, call, basis, fee, budget, onb)
+        rows, T, Fp, qe, qi = analyze(D, call, basis, fee, budget, onb, pay)
         F = S0 * math.exp((r - qe) * T)
         st.metric(q["name"] or D["sym"], fm(S0),
                   None if q["chg"] is None else f"{((1 + q['chg'] / 100) * S0 / q['price'] - 1) * 100:+.2f}%")
-        qtxt = f"Carry q {qe * 100:.2f}% (put-call parity)" if Fp else \
-            f"Div yield {qe * 100:.2f}% (TTM {fm(q['div_ttm'])})"
+        idx = D["sym"].lstrip("^") in INDEX
+        if Fp:
+            qtxt = f"Carry q {qe * 100:.2f}% (option-implied" + ("" if idx else f"; trailing div {q['q'] * 100:.1f}%") + ")"
+        elif pay == PAYS[2]:
+            qtxt = "Payout ignored (like Yahoo)"
+        else:
+            qtxt = f"Div yield {qe * 100:.2f}% (TTM {fm(q['div_ttm'])})" + (
+                f" · options imply {qi * 100:.1f}%" if qi is not None else "")
         sp = lambda txt, t: f'<span title="{hesc(t, quote=True)}">{txt}</span>'
         html('<div class="cap">' + " · ".join([
             sp(f"1y HV {fp(q['hv'], False) if q['hv'] else '—'}", "Historical volatility: annualized swings of daily "
                "closes over the last year (20 days: " + (fp(q.get("hv20"), False) if q.get("hv20") else "—") + ")"),
-            sp(qtxt, "Carry from put-call parity (indices)" if Fp else "Trailing 12-month dividends / price, used as "
-               "a continuous yield in Black-Scholes"),
+            sp(qtxt, "Option-implied = dividends + borrow cost priced in by the options (put-call parity). Div yield = "
+               "trailing 12-month dividends / price. Choose in Settings → Payout assumption"),
             sp(f"Rate {r * 100:.2f}%", "Risk-free rate: 13-week T-bill yield"),
             sp(f"Fwd at expiry {fm(F)}", "Forward price at expiry: spot grown at rate minus dividend yield")]) + "</div>")
         age = time.time() - D["fetched"]
@@ -1307,7 +1353,8 @@ with tab_scr:
                    "Moneyness = % OTM (calls K/S − 1, puts 1 − K/S; negative = ITM). "
                    "Lambda Λ = Δ × spot ÷ premium (option % move per 1% move in the stock). "
                    "IV solved from mid (OTM side per strike) with Black-Scholes-Merton using the T-bill rate and "
-                   "trailing dividend yield, or the parity forward for indices (European approx.). "
+                   "payout set in Settings (European approx.; option-implied forward for indices). If calls and puts disagree with "
+                   "that payout, each contract's IV comes from its own quotes. ~ / ± = bid-ask too wide for a firm IV. "
                    "Sell Ann = return if the stock is unchanged at expiry: (bid − f − intrinsic) ÷ spot for "
                    "calls (covered) or ÷ strike for puts (cash-secured), × 1/T years (≈ 365/DTE, simple). "
                    "Sell Ann on budget (switch in Settings): n = budget ÷ (100 × strike for puts, 100 × spot for covered "
